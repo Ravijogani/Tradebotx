@@ -42,84 +42,15 @@ export const BacktestPanel = ({ blocks, strategyName }: BacktestPanelProps) => {
   const [result, setResult] = useState<BacktestResult | null>(null);
   const { toast } = useToast();
 
+  // No real backtest engine is connected to the Strategy Builder yet. This panel used to show
+  // invented results made from random numbers; they were removed (owner decision, 1 Dec 2026)
+  // because a trading product must never display made-up performance. Until a genuine backtest
+  // service is wired in, the panel shows no results at all.
   const runBacktest = async () => {
-    if (blocks.length === 0) {
-      toast({
-        title: "No blocks",
-        description: "Add blocks to your strategy before backtesting",
-        variant: "destructive"
-      });
-      return;
-    }
-
-    setRunning(true);
-    setProgress(0);
-    setResult(null);
-
-    // Simulate backtest progress
-    const progressInterval = setInterval(() => {
-      setProgress(prev => {
-        if (prev >= 95) {
-          clearInterval(progressInterval);
-          return 95;
-        }
-        return prev + Math.random() * 15;
-      });
-    }, 300);
-
-    try {
-      // Simulate backtest (in production, this would call an actual backtest service)
-      await new Promise(resolve => setTimeout(resolve, 3000));
-
-      clearInterval(progressInterval);
-      setProgress(100);
-
-      // Generate simulated results based on strategy complexity
-      const hasRiskManagement = blocks.some(b => 
-        b.block.name.toLowerCase().includes("stop") || 
-        b.block.name.toLowerCase().includes("take profit")
-      );
-      const hasFilters = blocks.some(b => b.block.block_type === "filter");
-      const indicatorCount = blocks.filter(b => b.block.block_type === "indicator").length;
-
-      // More sophisticated strategies tend to have better results
-      const baseWinRate = 45 + (indicatorCount * 3) + (hasFilters ? 5 : 0) + (hasRiskManagement ? 5 : 0);
-      const winRate = Math.min(65, baseWinRate + (Math.random() * 10 - 5));
-      
-      const totalTrades = Math.floor(50 + Math.random() * 150);
-      const winningTrades = Math.floor(totalTrades * (winRate / 100));
-      const losingTrades = totalTrades - winningTrades;
-      
-      const avgWin = 50 + Math.random() * 100;
-      const avgLoss = 30 + Math.random() * 60;
-      
-      const totalPnL = (winningTrades * avgWin) - (losingTrades * avgLoss);
-      const profitFactor = losingTrades > 0 ? (winningTrades * avgWin) / (losingTrades * avgLoss) : 2;
-
-      setResult({
-        totalTrades,
-        winningTrades,
-        losingTrades,
-        winRate: Math.round(winRate * 10) / 10,
-        totalPnL: Math.round(totalPnL * 100) / 100,
-        maxDrawdown: Math.round((10 + Math.random() * 15) * 100) / 100,
-        sharpeRatio: Math.round((0.5 + Math.random() * 2) * 100) / 100,
-        profitFactor: Math.round(profitFactor * 100) / 100,
-        avgWin: Math.round(avgWin * 100) / 100,
-        avgLoss: Math.round(avgLoss * 100) / 100
-      });
-
-      toast({ title: "Backtest completed" });
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      toast({
-        title: "Backtest failed",
-        description: message,
-        variant: "destructive"
-      });
-    } finally {
-      setRunning(false);
-    }
+    toast({
+      title: "Backtesting is not available yet",
+      description: "No real backtest engine is connected, so no results are shown.",
+    });
   };
 
   return (
@@ -130,6 +61,9 @@ export const BacktestPanel = ({ blocks, strategyName }: BacktestPanelProps) => {
             <BarChart3 className="h-4 w-4" />
             Backtest Configuration
           </CardTitle>
+          <CardDescription className="text-xs">
+            Backtesting isn't connected to a real engine yet, so no results are shown.
+          </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
           {/* Symbol & Timeframe */}
@@ -205,7 +139,7 @@ export const BacktestPanel = ({ blocks, strategyName }: BacktestPanelProps) => {
             className="w-full"
             size="sm"
             onClick={runBacktest}
-            disabled={running || blocks.length === 0}
+            disabled
           >
             {running ? (
               <>
@@ -215,7 +149,7 @@ export const BacktestPanel = ({ blocks, strategyName }: BacktestPanelProps) => {
             ) : (
               <>
                 <Play className="h-4 w-4 mr-2" />
-                Run Backtest
+                Backtest not available yet
               </>
             )}
           </Button>
