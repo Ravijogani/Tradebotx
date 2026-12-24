@@ -8059,6 +8059,82 @@ def validate_lot_size(symbol: str, lot_size: float) -> float:
         logger.error(f"Error validating lot size: {e}")
         return 0.0
 
+def calculate_verified_order_volume(symbol: str, direction: str, entry_price: float,
+                                   stop_loss: float, risk_money: float,
+                                   account_equity: float) -> Dict[str, Any]:
+    """
+    Recalculate volume from the FINAL entry and FINAL stop immediately before
+    submission. The broker-stop guard can move a structural stop farther away;
+    using the earlier lot after that change would increase actual account risk.
+
+    Returns an explicit zero-volume rejection when contract value, equity,
+    risk budget, or broker volume cannot be verified.
+    """
+    result = {
+        "accepted": False, "lot_size": 0.0, "lot_raw": 0.0,
+        "risk_per_lot": 0.0, "actual_risk_dollars": 0.0,
+        "actual_risk_percent": 0.0, "reason": "uninitialised",
+    }
+    try:
+        entry = float(entry_price)
+        stop = float(stop_loss)
+        budget = float(risk_money)
+        equity = float(account_equity)
+        if (not all(math.isfinite(v) for v in (entry, stop, budget, equity))
+                or entry <= 0 or stop <= 0 or budget <= 0 or equity <= 0
+                or abs(entry - stop) <= 0):
+            result["reason"] = "invalid final prices or risk budget"
+            return result
+
+        order_type = mt5.ORDER_TYPE_BUY if direction == "BUY" else mt5.ORDER_TYPE_SELL
+        risk_per_lot = 0.0
+        try:
+            broker_loss = mt5.order_calc_profit(order_type, symbol, 1.0, entry, stop)
+            if broker_loss is not None and math.isfinite(float(broker_loss)):
+                risk_per_lot = abs(float(broker_loss))
+        except Exception as exc:
+            logger.debug(f"[FINAL SIZE] {symbol}: order_calc_profit unavailable: {exc}")
+
+        if risk_per_lot <= 0:
+            info = mt5.symbol_info(symbol)
+            tick_value = getattr(info, "trade_tick_value", 0) if info else 0
+            tick_size = getattr(info, "trade_tick_size", 0) if info else 0
+            if (tick_value and tick_size and tick_value > 0 and tick_size > 0
+                    and math.isfinite(float(tick_value)) and math.isfinite(float(tick_size))):
+                risk_per_lot = abs(entry - stop) / float(tick_size) * float(tick_value)
+
+        if not math.isfinite(risk_per_lot) or risk_per_lot <= 0:
+            result["reason"] = "broker contract value unavailable for final stop"
+            return result
+
+        lot_raw = budget / risk_per_lot
+        lot_size = validate_lot_size(symbol, lot_raw)
+        if not math.isfinite(float(lot_size)) or lot_size <= 0:
+            result.update({"lot_raw": lot_raw, "risk_per_lot": risk_per_lot,
+                           "reason": "final-stop risk budget is below broker minimum or margin"})
+            return result
+
+        actual_risk = float(lot_size) * risk_per_lot
+        actual_pct = actual_risk / equity * 100.0
+        hard_cap = float(risk_limits.PLATFORM_MAX_RISK_PER_TRADE_PERCENT)
+        if not math.isfinite(actual_pct) or actual_pct > hard_cap + 1e-9:
+            result.update({"lot_raw": lot_raw, "risk_per_lot": risk_per_lot,
+                           "actual_risk_dollars": actual_risk,
+                           "actual_risk_percent": actual_pct,
+                           "reason": f"final-stop risk {actual_pct:.4f}% exceeds platform cap {hard_cap:.4f}%"})
+            return result
+
+        result.update({
+            "accepted": True, "lot_size": float(lot_size), "lot_raw": lot_raw,
+            "risk_per_lot": risk_per_lot, "actual_risk_dollars": actual_risk,
+            "actual_risk_percent": actual_pct, "reason": "verified",
+        })
+        return result
+    except Exception as exc:
+        result["reason"] = f"final-stop sizing error: {exc}"
+        return result
+
+
 def is_spread_safe(symbol: str, target_pips: float) -> bool:
     """
     NOTE: This function is not currently called -- spread check is done
@@ -8436,6 +8512,22 @@ def place_ai_trade(local_signal: Dict, account_equity: float, current_daily_pnl:
             )
             return False
 
+        # The stop-level guard above may have widened the structural stop.
+        # Recalculate volume from the final entry/SL pair; never reuse a lot
+        # sized against the earlier stop distance.
+        _final_sizing = calculate_verified_order_volume(
+            symbol, direction, final_entry, sl, risk_money, account_equity
+        )
+        if not _final_sizing["accepted"]:
+            logger.warning(
+                f"[FINAL SIZE VETO] {symbol}: {_final_sizing['reason']} "
+                f"(entry={final_entry:.{digits}f}, sl={sl:.{digits}f})"
+            )
+            return False
+        lot_size = _final_sizing["lot_size"]
+        actual_risk_pct = _final_sizing["actual_risk_percent"]
+        actual_risk_dollars = _final_sizing["actual_risk_dollars"]
+
         request = {
             "action": mt5.TRADE_ACTION_DEAL,
             "symbol": symbol,
@@ -8463,6 +8555,18 @@ def place_ai_trade(local_signal: Dict, account_equity: float, current_daily_pnl:
         else:
             request["type_filling"] = mt5.ORDER_FILLING_RETURN
         
+        # MT5 preflight: retcode=0 is a successful OrderCheck result.
+        # A successful check is not a fill guarantee; order_send and the
+        # subsequent execution reconciliation remain authoritative.
+        check = mt5.order_check(request)
+        if check is None or getattr(check, "retcode", None) != 0:
+            logger.warning(
+                f"[ORDER CHECK VETO] {symbol}: "
+                f"{getattr(check, 'retcode', 'NO_RESULT')} "
+                f"{getattr(check, 'comment', '')}"
+            )
+            return False
+
         result = mt5.order_send(request)
         
         if result and result.retcode == mt5.TRADE_RETCODE_DONE:
@@ -8474,7 +8578,7 @@ def place_ai_trade(local_signal: Dict, account_equity: float, current_daily_pnl:
                 f"Entry:{final_entry:.{digits}f} SL:{sl:.{digits}f} TP:{tp:.{digits}f} | "
                 f"SL_dist:{sl_dist_pts:.{digits}f} Spread:{spread_at_open:.{digits}f} "
                 f"Ratio:{spread_at_open/sl_dist_pts*100:.1f}% | RR:1:{rr_ratio:.1f} | "
-                f"Risk:{final_risk_percent:.2f}% Edge:{edge_score}"
+                f"Risk:{actual_risk_pct:.2f}% (target {final_risk_percent:.2f}%) Edge:{edge_score}"
             )
             # Telegram trade alert
             _portfolio_pct = (len(state.open_positions) * config.BASE_RISK_PERCENT)
@@ -8492,7 +8596,7 @@ def place_ai_trade(local_signal: Dict, account_equity: float, current_daily_pnl:
                 f"SL: <code>{sl:.{digits}f}</code> ({sl_dist_pts:.{digits}f} pts | {sl_dist_pts/final_entry*100:.2f}%)\n"
                 f"TP: <code>{tp:.{digits}f}</code> (RR 1:{rr_ratio:.1f})\n"
                 f"Spread: {spread_at_open:.{digits}f} ({spread_at_open/sl_dist_pts*100:.1f}% of SL dist)\n"
-                f"Lot: {lot_size} | Risk: {final_risk_percent:.2f}% | Edge: {edge_score:.0f}\n"
+                f"Lot: {lot_size} | Actual risk: {actual_risk_pct:.2f}% (target {final_risk_percent:.2f}%) | Edge: {edge_score:.0f}\n"
                 f"Portfolio risk: ~{_portfolio_pct:.1f}% | Equity: ${account_equity:.2f}"
             )
             async_logger.log_trade_async({
@@ -8519,7 +8623,7 @@ def place_ai_trade(local_signal: Dict, account_equity: float, current_daily_pnl:
                 # just wasn't threaded through to the DB write until now.
                 'take_profit': tp, 'lot_size': lot_size,
                 'strategy_name': local_signal.get('setup_type', 'EDGE_ENGINE'),
-                'ai_risk_percent': final_risk_percent,
+                'ai_risk_percent': actual_risk_pct,
                 'metadata': {
                     'edge_score': edge_score,
                     'spread_at_open': spread_at_open,
