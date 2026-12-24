@@ -29,3 +29,22 @@ def test_stop_does_not_require_mt5_password_decryption_or_setup_approval():
 def test_missing_strategy_engine_mapping_fails_closed():
     assert "Strategy has no valid trading-engine mapping" in TRIGGER_SOURCE
     assert "strategy?.python_script_path || 'hybrid_trading_bot_multiuser.py'" not in TRIGGER_SOURCE
+
+
+def main():
+    tests = [value for name, value in globals().items()
+             if name.startswith("test_") and callable(value)]
+    failures = []
+    for test in tests:
+        try:
+            test()
+            print(f"PASS: {test.__name__}")
+        except Exception as exc:
+            failures.append((test.__name__, exc))
+            print(f"FAIL: {test.__name__}: {type(exc).__name__}: {exc}")
+    print(f"\\n{len(tests) - len(failures)} passed, {len(failures)} failed")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
