@@ -51,8 +51,10 @@ check("intended risk is always clamped to [0.25%, 1.5%]", t1)
 
 def t2():
     # Drawdown must throttle to a full stop, not merely shrink.
-    assert _calc(drawdown=8.0) == 0.25 or _calc(drawdown=8.0) < _calc(drawdown=0.0), \
-        "8% drawdown does not reduce size"
+    assert _calc(drawdown=8.0) == 0.0, \
+        "8% drawdown must veto new entries, not return the 0.25% minimum"
+    assert _calc(drawdown=9.0) == 0.0, \
+        "drawdown above the stop must remain a hard veto"
     for dd in (0.0, 2.0, 4.0, 6.0):
         assert _calc(drawdown=dd) >= _calc(drawdown=dd + 2.0), \
             f"risk did not fall going into deeper drawdown at {dd}%"
