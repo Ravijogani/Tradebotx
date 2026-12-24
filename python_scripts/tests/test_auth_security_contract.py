@@ -4,7 +4,7 @@ import pathlib
 REPO = pathlib.Path(__file__).resolve().parents[2]
 LOGIN = (REPO / "src/pages/auth/Login.tsx").read_text(encoding="utf-8")
 OTP_UI = (REPO / "src/components/auth/OTPVerification.tsx").read_text(encoding="utf-8")
-OTP_MIGRATION = (REPO / "supabase/migrations/20261225110000_harden_otp_verification.sql").read_text(encoding="utf-8")
+OTP_MIGRATION = (REPO / "supabase/migrations/20261225110000_lock_down_otp_verification.sql").read_text(encoding="utf-8")
 
 
 def test_login_clears_temporary_session_before_sending_otp():
@@ -25,11 +25,11 @@ def test_failed_otp_delivery_cannot_leave_password_session_active():
 def test_signup_otp_is_the_supabase_email_confirmation_event():
     assert "IF p_otp_type = 'signup' THEN" in OTP_MIGRATION
     assert "UPDATE auth.users" in OTP_MIGRATION
-    assert "email_confirmed_at = COALESCE(email_confirmed_at, NOW())" in OTP_MIGRATION
+    assert "email_confirmed_at = COALESCE(email_confirmed_at, now())" in OTP_MIGRATION
 
 
 def test_otp_verification_is_server_side_and_single_use():
-    assert "supabase.rpc('verify_otp'" in OTP_UI
+    assert "supabase.functions.invoke('verify-otp'" in OTP_UI
     assert "SET verified = true" in OTP_MIGRATION
     assert "attempts < 5" in OTP_MIGRATION
 
