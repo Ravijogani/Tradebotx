@@ -21,7 +21,7 @@ serve(async (req) => {
     const finalOtpType = otp_type || otpType;
     const allowedOtpTypes = new Set(['signup', 'login', 'admin_login', 'forgot-password']);
 
-    if (!email || email.length > 254 || !/^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(email)) {
+    if (!email || email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
       return new Response(JSON.stringify({ error: 'A valid email address is required' }), {
         status: 400,
         headers: { ...corsHeaders, 'Content-Type': 'application/json' },
