@@ -7262,12 +7262,13 @@ def manage_all_positions():
                             f"R achieved: {_be_plan['r']:.1f}R"
                         )
                     else:
-                        logger.debug(f"[TRAIL STAGE1] {symbol} #{ticket}: modify failed, marking done")
-                        state.be_moved.add(ticket)
-                        try:
-                            trade_db.update_metadata(ticket, {'be_moved': True})
-                        except Exception:
-                            pass
+                        # Do not latch a failed broker modification as complete.
+                        # The position remains exposed until MT5 confirms the SL
+                        # change; retry on the next management cycle.
+                        logger.warning(
+                            f"[TRAIL STAGE1] {symbol} #{ticket}: breakeven SL "
+                            "modification failed; will retry on the next cycle"
+                        )
                 elif (r_multiple >= config.BREAKEVEN_TRIGGER_RR and
                       ((is_buy and round(sl, _dig_m) >= round(entry_price, _dig_m)) or
                        ((not is_buy) and 0 < round(sl, _dig_m) <= round(entry_price, _dig_m)))):
