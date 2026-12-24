@@ -30,6 +30,7 @@ import google.generativeai as genai
 import market_intelligence as mi
 import bot_control
 import risk_limits
+from execution_reconciliation import (ExecutionStatus, classify_market_order_result, reconcile_market_order_position, read_execution_latch, write_execution_latch)
 import structure_tools as st
 import decision_journal as dj
 from datetime import datetime, timezone, timedelta
@@ -3390,6 +3391,11 @@ def resolve_intraday_tp(signal: Dict, symbol: str, direction: str,
 def place_intraday_trade(signal: Dict, account_equity: float):
     """Execute intraday trade with pre-trade risk validation"""
     try:
+        _execution_latch = read_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER)
+        if _execution_latch or getattr(state, 'execution_uncertain', False):
+            logger.critical(f"[INTRADAY EXECUTION HALT] unresolved account execution: {_execution_latch}")
+            return "EXECUTION_UNCERTAIN"
+
         # CRITICAL: Validate risk before placing trade
         is_valid, reason = validate_trade_risk(signal, account_equity)
         if not is_valid:
@@ -3530,10 +3536,89 @@ def place_intraday_trade(signal: Dict, account_equity: float):
             )
             return False
 
-        result = mt5.order_send(request)
+        _account = mt5.account_info()
+        _hedging_mode = getattr(mt5, 'ACCOUNT_MARGIN_MODE_RETAIL_HEDGING', 2)
+        if _account is None or getattr(_account, 'margin_mode', None) != _hedging_mode:
+            logger.error("[INTRADAY EXECUTION HALT] execution requires a hedging account")
+            return False
 
-        if result and result.retcode == mt5.TRADE_RETCODE_DONE:
-            ticket = result.order
+        result = mt5.order_send(request)
+        _execution = classify_market_order_result(result, mt5)
+        if _execution.status == ExecutionStatus.REJECTED:
+            logger.error(f"[INTRADAY ORDER REJECTED] {symbol}: {getattr(result, 'retcode', None)} {getattr(result, 'comment', '')}")
+            return False
+        if _execution.status in (ExecutionStatus.UNKNOWN, ExecutionStatus.UNRECONCILED):
+            state.execution_uncertain = True
+            _saved = write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, symbol, _execution.reason, _execution.order_ticket, _execution.deal_ticket, _execution.filled_volume)
+            logger.critical(f"[INTRADAY EXECUTION HALT] {symbol}: {_execution.reason}; durable_latch={_saved}")
+            if not _saved:
+                raise SystemExit("Intraday execution latch persistence failed")
+            send_telegram_message(f"<b>EXECUTION SAFETY HALT</b>\\n{symbol}: broker result uncertain; manual reconciliation required.")
+            return "EXECUTION_UNCERTAIN"
+
+        _execution = reconcile_market_order_position(mt5, _execution, symbol, MAGIC_NUMBER)
+        if _execution.status == ExecutionStatus.UNRECONCILED:
+            state.execution_uncertain = True
+            _saved = write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, symbol, _execution.reason, _execution.order_ticket, _execution.deal_ticket, _execution.filled_volume)
+            logger.critical(f"[INTRADAY POSITION HALT] {symbol}: {_execution.reason}; durable_latch={_saved}")
+            if not _saved:
+                raise SystemExit("Intraday position latch persistence failed")
+            send_telegram_message(f"<b>EXECUTION SAFETY HALT</b>\\n{symbol}: fill reported but position could not be reconciled.")
+            return "EXECUTION_UNCERTAIN"
+
+        ticket = _execution.position_ticket
+        requested_volume = float(lot_size)
+        lot_size = float(_execution.filled_volume)
+        if not ticket or requested_volume <= 0 or lot_size > requested_volume + 1e-9:
+            state.execution_uncertain = True
+            _saved = write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, symbol, "intraday fill ticket/volume mismatch", _execution.order_ticket, _execution.deal_ticket, lot_size)
+            if not _saved:
+                raise SystemExit("Intraday volume latch persistence failed")
+            return "EXECUTION_UNCERTAIN"
+
+        if _execution.status == ExecutionStatus.PARTIALLY_FILLED:
+            try:
+                residual_orders = mt5.orders_get(ticket=_execution.order_ticket)
+            except Exception:
+                residual_orders = None
+            if residual_orders is None:
+                state.execution_uncertain = True
+                _saved = write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, symbol, "could not inspect intraday partial-fill residual", _execution.order_ticket, _execution.deal_ticket, lot_size)
+                if not _saved:
+                    raise SystemExit("Intraday residual latch persistence failed")
+                return "EXECUTION_UNCERTAIN"
+            if residual_orders:
+                remove_result = mt5.order_send({"action": mt5.TRADE_ACTION_REMOVE, "order": _execution.order_ticket})
+                try:
+                    remaining_orders = mt5.orders_get(ticket=_execution.order_ticket)
+                except Exception:
+                    remaining_orders = None
+                if (not remove_result or getattr(remove_result, 'retcode', None) != mt5.TRADE_RETCODE_DONE
+                        or remaining_orders is None or remaining_orders):
+                    state.execution_uncertain = True
+                    _saved = write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, symbol, "intraday partial residual could not be cancelled", _execution.order_ticket, _execution.deal_ticket, lot_size)
+                    if not _saved:
+                        raise SystemExit("Intraday residual latch persistence failed")
+                    return "EXECUTION_UNCERTAIN"
+
+        entry_price = float(_execution.fill_price)
+        try:
+            filled_loss = mt5.order_calc_profit(order_type, symbol, lot_size, entry_price, stop_loss)
+        except Exception:
+            filled_loss = None
+        if filled_loss is None or not math.isfinite(float(filled_loss)):
+            state.execution_uncertain = True
+            _saved = write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, symbol, "intraday filled risk unavailable", _execution.order_ticket, _execution.deal_ticket, lot_size)
+            if not _saved:
+                raise SystemExit("Intraday filled-risk latch persistence failed")
+            return "EXECUTION_UNCERTAIN"
+        actual_risk_percent = abs(float(filled_loss)) / account_equity * 100.0
+        if actual_risk_percent > config.MAX_RISK_PER_TRADE_PERCENT:
+            state.execution_uncertain = True
+            _saved = write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, symbol, "intraday actual filled risk exceeds hard cap", _execution.order_ticket, _execution.deal_ticket, lot_size)
+            if not _saved:
+                raise SystemExit("Intraday risk-cap latch persistence failed")
+            return "EXECUTION_UNCERTAIN"
             
             state.open_positions[ticket] = {
                 'symbol': symbol,
