@@ -99,7 +99,7 @@ import session_opens
 import midnight_sd
 import decision_journal as dj
 import risk_limits
-from execution_reconciliation import (ExecutionStatus, classify_market_order_result, reconcile_market_order_position, read_execution_latch, write_execution_latch)
+from execution_reconciliation import (ExecutionStatus, classify_market_order_result, reconcile_market_order_position, reconcile_pending_order_activation, read_execution_latch, write_execution_latch)
 import structure_tools as st
 from datetime import datetime, timezone, timedelta
 from typing import Dict, List, Optional, Tuple, Any
@@ -11941,60 +11941,78 @@ def check_swappy_expirations():
 
     for ticket, info in list(state.swappy_pending.items()):
         if ticket not in order_ids:
-            state.swappy_triggered[ticket] = info  # triggered -> track for SL
-            to_remove.append(ticket)
-            if ticket in pos_ids:
-                # BUG FIX: Swappy trades were never logged to the trade DB at
-                # all -- place_swappy_pending_order() only ever wrote into
-                # state.swappy_pending/state.swappy_triggered, never
-                # state.open_positions and never log_trade_async(). Net
-                # effect: Swappy trades never appeared in
-                # trade_db.get_session_trades(), so ai_analyze_closed_trades()
-                # could never see a 'SWAPPY_3C' win rate to ban/unban by --
-                # same root cause as AOX (see execute_aox_layer). Fixed here,
-                # at the one point this function can tell the order actually
-                # FILLED into a live position rather than just expiring
-                # unfilled: register it in state.open_positions (same shape
-                # AOX/place_ai_trade use, so update_closed_trades() picks up
-                # its close/exit-reason bookkeeping with no changes needed
-                # there) and log it to the DB with strategy_name='SWAPPY_3C'.
-                if not hasattr(state, 'open_positions'): state.open_positions = {}
-                state.open_positions[ticket] = {
-                    'params': {
-                        'sl': info.get('sl', 0.0), 'tp': info.get('tp', 0.0),
-                        'initial_sl': info.get('sl', 0.0),
-                        'entry_price': info.get('entry_price', 0.0), 'symbol': info['symbol'],
-                        'strategy_type': 'SWAPPY',
-                        'open_time': time.time(),
-                        'is_runner': False,
-                        'edge_score': 70.0,
-                        'exit_aggressiveness': 'HOLD',
-                        # entry_session/entry_hour/entry_adx -- see capture_entry_market_context's
-                        # docstring. Captured here at FILL-detection time (this branch only runs
-                        # once the pending order is confirmed to have become a live position),
-                        # not at the earlier pending-order placement -- closer to the real entry
-                        # moment than analyzing it whenever the loss eventually gets closed out.
-                        **capture_entry_market_context(info['symbol']),
+            # The pending-order ticket is NOT assumed to be the live position
+            # ticket. Join opening deals by deal.order, then resolve the exact
+            # position through deal.position_id before recording anything.
+            outcome = reconcile_pending_order_activation(
+                mt5, ticket, info['symbol'], MAGIC_NUMBER,
+                info.get('lot_size', 0.0), lookback_hours=24,
+            )
+            if outcome.status in (ExecutionStatus.FILLED, ExecutionStatus.PARTIALLY_FILLED):
+                position_ticket = outcome.position_ticket
+                if position_ticket in pos_ids:
+                    if not hasattr(state, 'open_positions'): state.open_positions = {}
+                    state.open_positions[position_ticket] = {
+                        'params': {
+                            'sl': info.get('sl', 0.0), 'tp': info.get('tp', 0.0),
+                            'initial_sl': info.get('sl', 0.0),
+                            'entry_price': outcome.fill_price or info.get('entry_price', 0.0),
+                            'symbol': info['symbol'], 'strategy_type': 'SWAPPY',
+                            'open_time': time.time(), 'is_runner': False,
+                            'edge_score': 70.0, 'exit_aggressiveness': 'HOLD',
+                            **capture_entry_market_context(info['symbol']),
+                        }
                     }
-                }
-                async_logger.log_trade_async({
-                    'timestamp': datetime.utcnow().isoformat(), 'ticket': ticket, 'symbol': info['symbol'],
-                    'direction': info['direction'], 'entry_price': info.get('entry_price', 0.0),
-                    'stop_loss': info.get('sl', 0.0), 'take_profit': info.get('tp', 0.0),
-                    'lot_size': info.get('lot_size', 0.0), 'strategy_name': 'SWAPPY_3C',
-                })
-                # The order actually FILLED -- this is the one that matters, and
-                # it had no alert at all. A Swappy position could open, run and
-                # close without a single Telegram message about it.
-                send_telegram_notification(
-                    f"<b>TRADE OPENED</b>\n\n"
-                    f"<b>{info['symbol']}</b> {info['direction']} | Strategy: SWAPPY_3C\n"
-                    f"Entry: <code>{info.get('entry_price', 0.0):.5f}</code>\n"
-                    f"SL: <code>{info.get('sl', 0.0):.5f}</code>\n"
-                    f"TP: <code>{info.get('tp', 0.0):.5f}</code>\n"
-                    f"Lot: {info.get('lot_size', 0.0)}")
+                    state.swappy_triggered[position_ticket] = info
+                    async_logger.log_trade_async({
+                        'timestamp': datetime.utcnow().isoformat(),
+                        'ticket': position_ticket, 'symbol': info['symbol'],
+                        'direction': info['direction'],
+                        'entry_price': outcome.fill_price or info.get('entry_price', 0.0),
+                        'stop_loss': info.get('sl', 0.0),
+                        'take_profit': info.get('tp', 0.0),
+                        'lot_size': outcome.filled_volume, 'strategy_name': 'SWAPPY_3C',
+                    })
+                    send_telegram_notification(
+                        f"<b>TRADE OPENED</b>\\n\\n"
+                        f"<b>{info['symbol']}</b> {info['direction']} | Strategy: SWAPPY_3C\\n"
+                        f"Entry: <code>{(outcome.fill_price or info.get('entry_price', 0.0)):.5f}</code>\\n"
+                        f"SL: <code>{info.get('sl', 0.0):.5f}</code>\\n"
+                        f"TP: <code>{info.get('tp', 0.0):.5f}</code>\\n"
+                        f"Lot: {outcome.filled_volume}")
+                    if outcome.status == ExecutionStatus.PARTIALLY_FILLED:
+                        logger.critical(
+                            f"[SWAPPY HALT] order {ticket} partially activated as "
+                            f"position {position_ticket}; residual/order state requires review"
+                        )
+                        write_execution_latch(
+                            DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER,
+                            info['symbol'], "Swappy pending order partially filled; operator review required",
+                            order_ticket=ticket, filled_volume=outcome.filled_volume,
+                        )
+                else:
+                    logger.critical(
+                        f"[SWAPPY HALT] reconciled position {position_ticket} is not visible "
+                        "in the current position snapshot; refusing to infer state"
+                    )
+            else:
+                # An expired/cancelled order has no opening deal. If the
+                # broker history is delayed or inconsistent, retain the
+                # pending record and halt new entries rather than mislabel it
+                # as an expiry or fabricate an open trade.
+                logger.critical(
+                    f"[SWAPPY HALT] pending order {ticket} disappeared but cannot be "
+                    f"reconciled: {outcome.reason}"
+                )
+                write_execution_latch(
+                    DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER,
+                    info['symbol'], outcome.reason, order_ticket=ticket,
+                    filled_volume=outcome.filled_volume,
+                )
+                continue
+            to_remove.append(ticket)
             continue
-        sym  = info['symbol']
+        sym  = info['symbol']        sym  = info['symbol']
         tick = mt5.symbol_info_tick(sym)
         if not tick: continue
         cur  = tick.bid
