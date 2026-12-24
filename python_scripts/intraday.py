@@ -3518,9 +3518,21 @@ def place_intraday_trade(signal: Dict, account_equity: float):
                 )
                 return False
 
+        # MT5 preflight catches invalid volume, stops, filling mode and
+        # insufficient margin before submission. A successful check is not a
+        # fill guarantee; order_send remains authoritative.
+        check = mt5.order_check(request)
+        if check is None or getattr(check, "retcode", None) != 0:
+            logger.warning(
+                f"[ORDER CHECK VETO] {symbol}: "
+                f"{getattr(check, 'retcode', 'NO_RESULT')} "
+                f"{getattr(check, 'comment', '')}"
+            )
+            return False
+
         result = mt5.order_send(request)
-        
-        if result.retcode == mt5.TRADE_RETCODE_DONE:
+
+        if result and result.retcode == mt5.TRADE_RETCODE_DONE:
             ticket = result.order
             
             state.open_positions[ticket] = {
