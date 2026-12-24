@@ -30,7 +30,7 @@ import google.generativeai as genai
 import market_intelligence as mi
 import bot_control
 import risk_limits
-from execution_reconciliation import (ExecutionStatus, classify_market_order_result, reconcile_market_order_position, read_execution_latch, write_execution_latch)
+from execution_reconciliation import (ExecutionStatus, classify_market_order_result, reconcile_market_order_position, read_execution_latch, write_execution_latch, serialized_account_execution)
 import structure_tools as st
 import decision_journal as dj
 from datetime import datetime, timezone, timedelta
@@ -3388,6 +3388,7 @@ def resolve_intraday_tp(signal: Dict, symbol: str, direction: str,
     return float(tp1), float(atr)
 
 
+@serialized_account_execution
 def place_intraday_trade(signal: Dict, account_equity: float):
     """Execute intraday trade with pre-trade risk validation"""
     try:
