@@ -6503,8 +6503,17 @@ def close_partial_position(ticket: int, volume: float, max_retries: int = 3) -> 
             }
             result = mt5.order_send(request)
             
-            if result and result.retcode == mt5.TRADE_RETCODE_DONE:
-                logger.info(f" Partial TP closed: {volume} lots of ticket {ticket}")
+            _done_partial = getattr(mt5, 'TRADE_RETCODE_DONE_PARTIAL', 10010)
+            if result and result.retcode in (mt5.TRADE_RETCODE_DONE, _done_partial):
+                _filled = float(getattr(result, 'volume', 0.0) or volume)
+                _status = "partially filled" if result.retcode == _done_partial else "filled"
+                logger.info(
+                    f" Partial TP {_status}: {_filled:.4f} lots of ticket {ticket} "
+                    f"(requested {volume:.4f})"
+                )
+                # A partial broker execution is still an execution. Do not retry
+                # the original close volume: that could close more than intended
+                # on the next cycle. The caller records the partial-exit event.
                 return True
             else:
                 logger.warning(f"Partial close failed (attempt {attempt+1}/{max_retries}): {result.comment if result else 'Unknown'}")
