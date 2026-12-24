@@ -12070,6 +12070,16 @@ def ai_trading_session():
                 time.sleep(30)
                 continue
 
+            # Re-check account mode on every loop, not only at initialization:
+            # an operator can switch the terminal to a real account while the
+            # connection remains healthy.
+            demo_ok, demo_reason = risk_limits.validate_demo_account(account_info)
+            if not demo_ok:
+                logger.critical(f"[DEMO SAFETY] Runtime account-mode change detected: {demo_reason}; stopping engine.")
+                send_telegram_notification(f"<b>DEMO SAFETY STOP</b> {demo_reason}")
+                mt5.shutdown()
+                break
+
             # --- EQUITY SANITY GATE ---
             # mt5.account_info() succeeds the moment the terminal is up, which
             # is BEFORE it has finished authenticating with the broker -- it
