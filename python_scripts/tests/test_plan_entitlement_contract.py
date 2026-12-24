@@ -49,6 +49,12 @@ def test_dashboard_uses_the_same_plan_inheritance_order():
     assert '.in("plan_type", allowedPlanTypes)' in UI
 
 
+def test_free_plan_partner_broker_limit_is_enforced_by_worker_endpoint():
+    assert "strategyAccess.planType === 'free'" in TRIGGER
+    assert "['XM', 'Vantage', 'PepperStone']" in TRIGGER
+    assert "Free plan requires an approved partner broker" in TRIGGER
+
+
 def main():
     tests = [value for name, value in globals().items()
              if name.startswith("test_") and callable(value)]
