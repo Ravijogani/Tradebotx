@@ -134,7 +134,8 @@ def test_main_execution_volume_guard_fails_closed():
     assert "floor_volume_to_step" in helper
     assert "return min_lot" not in helper
     assert "return 0.0" in helper
-    callsite = MAIN_SOURCE.index("lot_size = validate_lot_size(symbol, lot_raw)")
+    execution_start = MAIN_SOURCE.index("def place_ai_trade(")
+    callsite = MAIN_SOURCE.index("lot_size = validate_lot_size(symbol, lot_raw)", execution_start)
     assert "if lot_size <= 0:" in MAIN_SOURCE[callsite:callsite + 500]
 
 
