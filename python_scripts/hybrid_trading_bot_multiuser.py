@@ -99,7 +99,7 @@ import session_opens
 import midnight_sd
 import decision_journal as dj
 import risk_limits
-from execution_reconciliation import (ExecutionStatus, classify_market_order_result, reconcile_market_order_position, reconcile_pending_order_activation, read_execution_latch, write_execution_latch)
+from execution_reconciliation import (ExecutionStatus, classify_market_order_result, reconcile_market_order_position, reconcile_pending_order_activation, read_execution_latch, write_execution_latch, serialized_account_execution)
 import structure_tools as st
 from datetime import datetime, timezone, timedelta
 from typing import Dict, List, Optional, Tuple, Any
@@ -8228,6 +8228,7 @@ def adapt_sl_tp_for_volatility(symbol: str, base_sl_multiplier: float, base_tp_m
         logger.error(f"[VOLATILITY ADAPT] Error: {e}")
 
 
+@serialized_account_execution
 def place_ai_trade(local_signal: Dict, account_equity: float, current_daily_pnl: float) -> bool:
     """
     SMC PIPELINE EXECUTION:
@@ -9137,6 +9138,7 @@ def detect_fpfvg(df_m1: 'pd.DataFrame', direction: str) -> float:
     return 0.0
 
 
+@serialized_account_execution
 def execute_aox_layer(symbol: str, direction: str, entry_price: float,
                       sl: float, tp: float, risk_fraction: float,
                       layer_name: str, account_equity: float,
@@ -11689,6 +11691,7 @@ def strategy_banko_smc(df_m15: Optional['pd.DataFrame'],
 
 
 
+@serialized_account_execution
 def place_swappy_pending_order(symbol: str, sw: dict, direction: str,
                                entry_price: float, sl: float, account_equity: float,
                                df_m5: Optional['pd.DataFrame'] = None) -> bool:
