@@ -20,6 +20,7 @@ interface UserStrategy {
   id: string;
   strategy_id: string;
   is_running: boolean;
+  status: string | null;
   started_at: string | null;
   stopped_at: string | null;
 }
@@ -281,12 +282,23 @@ export const StrategySelection = () => {
     }
   };
 
-  const isStrategyRunning = (strategyId: string) => {
-    return userStrategies.some(us => us.strategy_id === strategyId && us.is_running);
+  const getTrackedUserStrategy = (strategyId: string) => {
+    return userStrategies.find(us => us.strategy_id === strategyId);
   };
 
-  const getRunningUserStrategy = (strategyId: string) => {
-    return userStrategies.find(us => us.strategy_id === strategyId && us.is_running);
+  const isStrategyRunning = (strategyId: string) => {
+    const state = getTrackedUserStrategy(strategyId);
+    return !!state && (state.is_running || state.status === "running");
+  };
+
+  const isStrategyBusy = (strategyId: string) => {
+    const state = getTrackedUserStrategy(strategyId);
+    if (!state) return false;
+    if (state.is_running || ["running", "stopping"].includes(state.status || "")) return true;
+    // A lost start acknowledgement must not leave the UI permanently disabled.
+    // The server independently permits a retry after this same two-minute grace.
+    return state.status === "starting" && !!state.started_at &&
+      Date.now() - new Date(state.started_at).getTime() < 120000;
   };
 
   if (loading) {
@@ -355,7 +367,8 @@ export const StrategySelection = () => {
             ) : (
               strategies.map((strategy) => {
                 const running = isStrategyRunning(strategy.id);
-                const userStrategy = getRunningUserStrategy(strategy.id);
+                const busy = isStrategyBusy(strategy.id);
+                const userStrategy = getTrackedUserStrategy(strategy.id);
                 const isLoading = actionLoading === strategy.id || actionLoading === userStrategy?.id;
 
                 return (
@@ -365,15 +378,15 @@ export const StrategySelection = () => {
                         <div className="flex-1">
                           <div className="flex items-center gap-2">
                             <CardTitle className="text-lg">{strategy.name}</CardTitle>
-                            {running && (
-                              <Badge className="bg-green-500/10 text-green-500 border-green-500/20">
-                                <CheckCircle className="w-3 h-3 mr-1" />
-                                Running
+                            {busy && (
+                              <Badge className={running ? "bg-green-500/10 text-green-500 border-green-500/20" : "bg-amber-500/10 text-amber-600 border-amber-500/20"}>
+                                {running ? <CheckCircle className="w-3 h-3 mr-1" /> : <Clock className="w-3 h-3 mr-1" />}
+                                {userStrategy?.status === "stopping" ? "Stopping" : running ? "Running" : "Starting"}
                               </Badge>
                             )}
                           </div>
                           <CardDescription className="mt-2">{strategy.description}</CardDescription>
-                          {running && userStrategy?.started_at && (
+                          {busy && userStrategy?.started_at && (
                             <p className="text-xs text-muted-foreground mt-2">
                               Started: {new Date(userStrategy.started_at).toLocaleString()}
                             </p>
@@ -386,7 +399,7 @@ export const StrategySelection = () => {
                     </CardHeader>
                     <CardContent>
                       <div className="flex gap-2">
-                        {!running ? (
+                        {!busy ? (
                           <Button
                             onClick={() => handleStartStrategy(strategy.id, strategy.name)}
                             disabled={isLoading}
