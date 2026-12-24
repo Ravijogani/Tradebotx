@@ -69,11 +69,9 @@ assert abs(proj['risk_per_lot'] - 100.0) < 1e-9, \
 assert abs(proj['actual_risk_percent'] - proj['intended_risk_percent']) < 0.05, \
     "A1 FAILED: normal-case actual risk should track intended risk closely"
 
-# A2: tiny account + wide stop on a high-tick-value symbol -> forces the
-# min-lot floor -- this is exactly the scenario the old code silently
-# proceeded on. actual_risk_percent must now come out clearly LARGER than
-# intended (proving it's derived from the real floored lot, not an
-# identity restatement of the input).
+# A2: tiny account + wide stop -> risk-sized volume is below the
+# broker minimum. Safe policy: zero volume and rejection, never round up
+# to a minimum lot that exceeds the requested risk budget.
 spec_xau = intraday.get_symbol_specs("XAUUSDm")
 proj2 = intraday._project_lot_and_risk(
     "XAUUSDm", entry_price=2400.0, stop_loss=2350.0,  # 50-dollar-wide SL
@@ -82,18 +80,16 @@ proj2 = intraday._project_lot_and_risk(
 print(f"A2 min-lot-floor XAUUSDm: lot_raw={proj2['lot_raw']:.5f}, lot_size={proj2['lot_size']}, "
       f"intended%={proj2['intended_risk_percent']:.3f}, actual%={proj2['actual_risk_percent']:.2f}")
 assert proj2['lot_raw'] < spec_xau['min_lot'], "A2 setup invalid: expected lot_raw below min_lot"
-assert proj2['actual_risk_percent'] > proj2['intended_risk_percent'] * 2, \
-    "A2 FAILED: actual risk should blow well past intended once floored to min_lot"
-print("A2 confirms: real floored risk is now visibly different from intended risk (old code could never see this)\n")
+assert proj2['lot_size'] == 0.0, "A2 FAILED: unaffordable minimum lot must produce zero volume"
+assert proj2['actual_risk_percent'] == 0.0, "A2 FAILED: zero-volume projection must carry zero executable risk"
+print("A2 confirms: unaffordable minimum lot is rejected rather than rounded up\n")
 
 # ---------------------------------------------------------------------
-# TEST B: validate_trade_risk end-to-end -- must REJECT when the real
-# min-lot-floored risk exceeds MAX_RISK_PER_TRADE_PERCENT (the old code
-# would have let this through, since actual_risk_percent == risk_percent
-# algebraically and risk_percent itself is always <= the cap by
-# construction elsewhere).
+# TEST B: validate_trade_risk end-to-end -- must REJECT when the broker
+# minimum lot cannot fit the requested risk budget. The volume helper
+# deliberately returns zero rather than rounding risk upward.
 # ---------------------------------------------------------------------
-print("--- TEST B: validate_trade_risk rejects real min-lot overshoot ---")
+print("--- TEST B: validate_trade_risk rejects unaffordable minimum lot ---")
 
 from types import SimpleNamespace
 
@@ -109,10 +105,10 @@ intraday.config.MAX_RISK_PER_TRADE_PERCENT = 2.0  # 2% cap
 
 signal = {'symbol': 'XAUUSDm', 'direction': 'BUY', 'stop_loss': 2350.0, 'confidence': 0.8}
 is_valid, reason = intraday.validate_trade_risk(signal, account_equity=200.0)
-print(f"B1 (min-lot overshoot, over cap): is_valid={is_valid}, reason={reason!r}")
-assert is_valid is False, "B1 FAILED: should have been rejected -- real risk (~250%) far exceeds the 2% cap"
-assert "exceeds per-trade limit" in reason, f"B1 FAILED: unexpected rejection reason: {reason}"
-print("B1 confirms: the old tautological check could NEVER have rejected this -- now it does.\n")
+print(f"B1 (minimum lot unaffordable): is_valid={is_valid}, reason={reason!r}")
+assert is_valid is False, "B1 FAILED: a requested size below broker minimum must be rejected"
+assert "below broker minimum" in reason, f"B1 FAILED: unexpected rejection reason: {reason}"
+print("B1 confirms: the engine refuses to round an unaffordable position up to min_lot.\n")
 
 # B2: normal, well-sized trade (same shape as A1) run through the FULL
 # validate_trade_risk end-to-end -- proves the fix doesn't just reject
