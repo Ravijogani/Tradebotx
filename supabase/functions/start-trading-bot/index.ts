@@ -2,6 +2,7 @@ import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { createClient } from "npm:@supabase/supabase-js@2";
 
 import { corsHeaders } from "../_shared/cors.ts";
+import { assertStrategyAccess } from "../_shared/plan-access.ts";
 
 serve(async (req) => {
   if (req.method === 'OPTIONS') {
@@ -31,7 +32,12 @@ serve(async (req) => {
       throw new Error('Strategy ID is required');
     }
 
-    console.log(`Starting trading bot for user ${user.id}, strategy ${strategyId}`);
+    // Enforce plan, expiry, concurrent-bot allowance and engine mapping on
+    // the server before creating any "starting" state or performance records.
+    const strategyAccess = await assertStrategyAccess(supabaseClient, user.id, strategyId);
+    const strategyName = strategyAccess.strategyName;
+
+    console.log(`Starting trading bot for user ${user.id}, strategy ${strategyId}, plan ${strategyAccess.planType}`);
 
     // Verify user setup is approved
     const { data: setup, error: setupError } = await supabaseClient
@@ -49,21 +55,6 @@ serve(async (req) => {
     if (!setup.mt5_account || !setup.mt5_password || !setup.mt5_server) {
       throw new Error('MT5 configuration is incomplete');
     }
-
-    // Get strategy details
-    const { data: strategy, error: strategyError } = await supabaseClient
-      .from('strategies')
-      .select('name, is_active')
-      .eq('id', strategyId)
-      .single();
-
-    if (strategyError) throw strategyError;
-
-    if (!strategy.is_active) {
-      throw new Error('This strategy is currently inactive');
-    }
-
-    const strategyName = strategy.name;
 
     // Check actual bot status from heartbeats (source of truth)
     const { data: heartbeat } = await supabaseClient
