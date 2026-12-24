@@ -118,6 +118,11 @@ def copy_rates_range(symbol, timeframe, date_from, date_to):
     return None
 
 
+def order_check(request):
+    _log.info("mt5_stub.order_check() called -- returning a harmless successful preflight")
+    return SimpleNamespace(retcode=0, comment="stub preflight only")
+
+
 def order_send(request):
     _log.error("mt5_stub.order_send() called -- backtest harness must not place real orders")
     return SimpleNamespace(retcode=-1, order=0, comment="blocked by backtest mt5_stub")
