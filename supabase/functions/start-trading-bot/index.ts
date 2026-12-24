@@ -74,6 +74,28 @@ serve(async (req) => {
       throw new Error('This strategy is already running');
     }
 
+    // Prevent duplicate start requests for the same strategy. The plan
+    // counter excludes the selected strategy, so this per-strategy guard is
+    // required to stop double-clicks/retries creating duplicate processes.
+    const { data: existingState, error: existingStateError } = await supabaseClient
+      .from('user_strategies')
+      .select('id, status, is_running, started_at')
+      .eq('user_id', user.id)
+      .eq('strategy_id', strategyId)
+      .maybeSingle();
+
+    if (existingStateError) throw existingStateError;
+    if (existingState?.is_running || ['running', 'stopping'].includes(existingState?.status || '')) {
+      throw new Error('This strategy is already running or stopping. Wait for the current state to reconcile.');
+    }
+    if (
+      existingState?.status === 'starting' &&
+      existingState.started_at &&
+      new Date(existingState.started_at).getTime() > Date.now() - 120000
+    ) {
+      throw new Error('This strategy is already starting. Wait for the startup check before retrying.');
+    }
+
     // Create or update user_strategy record - set status to 'starting', NOT is_running=true
     // Bot will confirm when it actually starts and gets a PID
     const { data: userStrategy, error: userStrategyError } = await supabaseClient
