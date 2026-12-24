@@ -42,7 +42,7 @@ serve(async (req) => {
     // Verify user setup is approved
     const { data: setup, error: setupError } = await supabaseClient
       .from('user_setup')
-      .select('admin_approved, mt5_account, mt5_password, mt5_server, account_size, risk_per_trade, max_positions, telegram_chat_id')
+      .select('admin_approved, risk_per_trade, max_positions, telegram_chat_id')
       .eq('user_id', user.id)
       .single();
 
@@ -52,9 +52,22 @@ serve(async (req) => {
       throw new Error('Your account setup is not yet approved by admin');
     }
 
-    if (!setup.mt5_account || !setup.mt5_password || !setup.mt5_server) {
-      throw new Error('MT5 configuration is incomplete');
+    // Resolve the selected account from the encrypted account vault. The
+    // browser never supplies credentials; it only manages which account is
+    // primary. The worker revalidates this exact account ID before decrypting.
+    const { data: selectedAccount, error: accountError } = await supabaseClient
+      .from('user_mt5_accounts')
+      .select('id, mt5_account, mt5_server, broker_name, account_size, is_active, is_primary')
+      .eq('user_id', user.id)
+      .eq('is_active', true)
+      .eq('is_primary', true)
+      .maybeSingle();
+
+    if (accountError) throw accountError;
+    if (!selectedAccount) {
+      throw new Error('No active primary MT5 account found. Select an active primary account in Account Settings.');
     }
+    const mt5AccountId = selectedAccount.id;
 
     // Check actual bot status from heartbeats (source of truth)
     const { data: heartbeat } = await supabaseClient
@@ -136,14 +149,14 @@ serve(async (req) => {
     // On restart, preserve the original initial_balance for accurate P&L tracking
     if (!existingPerf) {
       // First time starting this strategy - create new performance record
-      console.log(`First time starting strategy - setting initial balance to ${setup.account_size}`);
+      console.log(`First time starting strategy - setting initial balance to ${selectedAccount.account_size}`);
       await serviceClient
         .from('strategy_performance')
         .insert({
           user_id: user.id,
           strategy_id: strategyId,
-          initial_balance: setup.account_size || 10000,
-          current_balance: setup.account_size || 10000,
+          initial_balance: selectedAccount.account_size || 10000,
+          current_balance: selectedAccount.account_size || 10000,
           total_trades: 0,
           winning_trades: 0,
           losing_trades: 0,
@@ -178,7 +191,8 @@ serve(async (req) => {
       body: {
         action: 'start',
         strategyId,
-        strategyName
+        strategyName,
+        mt5AccountId
       }
     });
 
@@ -245,7 +259,7 @@ serve(async (req) => {
             userId: user.id,
             type: 'strategy_status',
             title: 'Bot starting',
-            message: `Strategy: ${strategyName}\nAccount: ${setup.mt5_account}\nYou'll receive another notification when the bot is confirmed running.`,
+            message: `Strategy: ${strategyName}\nAccount: ${selectedAccount.mt5_account}\nYou'll receive another notification when the bot is confirmed running.`,
           }
         });
       } catch (telegramError) {
