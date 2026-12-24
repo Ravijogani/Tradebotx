@@ -1458,6 +1458,13 @@ def swing_trading_session() -> None:
                     time.sleep(60)
                 continue
 
+            demo_ok, demo_reason = risk_limits.validate_demo_account(account_info)
+            if not demo_ok:
+                logger.critical(f"[DEMO SAFETY] Runtime account-mode change detected: {demo_reason}; stopping engine.")
+                send_telegram_message(f"DEMO SAFETY STOP: {demo_reason}")
+                mt5.shutdown()
+                break
+
             if now - last_heartbeat >= config.HEARTBEAT_INTERVAL:
                 last_heartbeat = now
                 db_manager.send_heartbeat()
