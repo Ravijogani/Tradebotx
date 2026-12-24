@@ -340,7 +340,7 @@ def reconcile_pending_order_activation(
         if order_history and len(order_history) == 1:
             terminal_no_fill = {
                 getattr(mt5_module, "ORDER_STATE_CANCELED", 2),
-                getattr(mt5_module, "ORDER_STATE_EXPIRED", 3),
+                getattr(mt5_module, "ORDER_STATE_EXPIRED", 6),
                 getattr(mt5_module, "ORDER_STATE_REJECTED", 5),
             }
             if getattr(order_history[0], "state", None) in terminal_no_fill:
