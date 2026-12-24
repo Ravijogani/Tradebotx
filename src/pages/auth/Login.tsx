@@ -53,7 +53,21 @@ const Login = () => {
       if (error) throw error;
 
       if (data.user) {
-        // Send OTP for additional verification
+        // Password verification must never leave an authenticated session
+        // behind while the second factor is pending. Clear the local session
+        // BEFORE sending the OTP, so an SMTP/rate-limit failure cannot bypass
+        // the OTP gate and leave the user signed in.
+        const { error: signOutError } = await supabase.auth.signOut({ scope: 'local' });
+        const { data: sessionCheck, error: sessionCheckError } = await supabase.auth.getSession();
+        if (sessionCheckError || sessionCheck.session) {
+          throw new Error('Could not clear the temporary login session. Please retry before continuing.');
+        }
+        if (signOutError) {
+          console.warn('Temporary login session was cleared locally, but remote sign-out reported:', signOutError);
+        }
+
+        // Only after confirming there is no local authenticated session do we
+        // issue the second-factor code.
         const { error: otpError } = await supabase.functions.invoke('send-otp', {
           body: {
             email: formData.email,
@@ -63,11 +77,8 @@ const Login = () => {
 
         if (otpError) {
           console.error('OTP sending error:', otpError);
-          throw new Error('Failed to send verification code');
+          throw new Error('Failed to send verification code. Please try signing in again.');
         }
-
-        // Sign out temporarily until OTP is verified
-        await supabase.auth.signOut();
 
         setUserEmail(formData.email);
         setShowOTPVerification(true);
