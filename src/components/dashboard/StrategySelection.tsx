@@ -108,14 +108,15 @@ export const StrategySelection = () => {
 
       if (subscriptionError) throw subscriptionError;
       const planType = subscription?.plans?.plan_type;
-      const planRanks: Record<string, number> = { free: 0, pro: 1, enterprise: 2 };
+      const planOrder = ["free", "pro", "enterprise"] as const;
+      const planRanks: Record<(typeof planOrder)[number], number> = { free: 0, pro: 1, enterprise: 2 };
       if (!planType || !(planType in planRanks)) {
         throw new Error("Your subscription plan could not be verified. Please contact support.");
       }
       setUserPlan(planType);
 
       // Higher plans inherit the strategy catalogue of lower tiers.
-      const allowedPlanTypes = ["free", "pro", "enterprise"].slice(0, planRanks[planType] + 1);
+      const allowedPlanTypes = planOrder.slice(0, planRanks[planType as (typeof planOrder)[number]] + 1);
 
       // This is only a presentation filter. The Edge Functions independently
       // enforce the same entitlement before any worker can be started.
