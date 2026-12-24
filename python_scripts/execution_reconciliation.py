@@ -80,12 +80,21 @@ def classify_market_order_result(result: Any, mt5_module: Any) -> ExecutionOutco
             reason="broker reported a fill retcode without a valid filled volume",
         )
 
+    if not math.isfinite(price) or price <= 0:
+        return ExecutionOutcome(
+            ExecutionStatus.UNRECONCILED,
+            order_ticket=order_ticket,
+            deal_ticket=deal_ticket,
+            filled_volume=volume,
+            reason="broker reported filled volume without a valid execution price",
+        )
+
     if not deal_ticket:
         return ExecutionOutcome(
             ExecutionStatus.UNRECONCILED,
             order_ticket=order_ticket,
             filled_volume=volume,
-            fill_price=price if math.isfinite(price) and price > 0 else None,
+            fill_price=price,
             reason="broker reported filled volume but supplied no deal ticket",
         )
 
