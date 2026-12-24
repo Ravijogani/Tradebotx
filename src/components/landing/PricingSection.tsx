@@ -31,10 +31,10 @@ const plans = [
     description: "For serious traders scaling their portfolio",
     features: [
       "Up to 5 Concurrent Strategies",
-      "Any MT5 Broker Supported",
+      "Other Compatible MT5 Brokers",
       "Platform Risk Guardrails & Trade Monitoring",
       "AI-Assisted Trading Insights",
-      "Priority Email & Telegram Alerts",
+      "Email & Telegram Alerts",
       "Advanced Analytics Dashboard",
       "Detailed Trade History & Reports",
       "Export Data (CSV/PDF)",
@@ -49,21 +49,12 @@ const plans = [
     name: "Enterprise",
     price: 299,
     period: "month",
-    description: "Maximum power for professional traders",
+    description: "For traders needing the highest strategy concurrency and catalogue access",
     features: [
       "Up to 999 Concurrent Strategies",
-      
-      
-      
+      "Free, Pro & Enterprise Strategy Catalogue",
       "Extended Bot Monitoring & Audit Logs",
-      
-      
-      
-      
-      
-      
-      
-      
+      "Advanced Analytics & Reporting",
     ],
     cta: "Start 7-Day Free Trial",
     popular: false,
@@ -109,7 +100,7 @@ export const PricingSection = () => {
                 </div>
 
                 <div className="flex items-baseline gap-1">
-                  <span className="text-5xl font-bold">${plan.price}</span>
+                  <span className="text-5xl font-bold">₹{plan.price}</span>
                   <span className="text-muted-foreground">/{plan.period}</span>
                 </div>
 
@@ -167,7 +158,7 @@ export const PricingSection = () => {
                   </div>
 
                   <div className="flex items-baseline gap-1">
-                    <span className="text-4xl font-bold">${plan.price}</span>
+                    <span className="text-4xl font-bold">₹{plan.price}</span>
                     <span className="text-muted-foreground text-sm">/{plan.period}</span>
                   </div>
 
