@@ -60,7 +60,7 @@ serve(async (req) => {
       // Start requests require an approved setup and complete credentials.
       const { data: setup, error: setupError } = await supabaseClient
         .from('user_setup')
-        .select('admin_approved, mt5_account, mt5_password, mt5_server, account_size, risk_per_trade, max_positions, telegram_chat_id')
+        .select('admin_approved, mt5_account, mt5_password, mt5_server, broker_name, account_size, risk_per_trade, max_positions, telegram_chat_id')
         .eq('user_id', user.id)
         .single();
 
