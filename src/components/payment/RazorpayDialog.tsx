@@ -125,8 +125,8 @@ export const RazorpayDialog = ({ open, onOpenChange, planId, planName, amount, u
         throw new Error("Razorpay Checkout could not be loaded. Please refresh and try again.");
       }
       const razorpay = new window.Razorpay(options);
-      setCheckoutOpen(true);
       razorpay.open();
+      setCheckoutOpen(true);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       toast({
