@@ -3174,50 +3174,65 @@ def validate_trade_risk(signal: Dict, account_equity: float) -> Tuple[bool, str]
             _risk_mult_vol = volatility_scaled_risk_multiplier(symbol)
         risk_percent = state.current_risk_percent * signal.get('risk_multiplier', 1.0) * _risk_mult_vol
 
-        # RISK-FIX: actual_risk_percent/risk_amount now come from the same
-        # real lot-size projection place_intraday_trade will use to size
-        # the order -- see _project_lot_and_risk's docstring for why the
-        # old computation here could never actually reject an oversized
-        # trade.
+        # Project the broker-realistic volume first, then apply portfolio and
+        # confidence tapering to the TARGET risk and project again. Previously
+        # the code reduced actual_risk_percent after sizing but kept the
+        # original lot size and risk_amount. Execution then recomputed the
+        # untapered risk, so the displayed/validated risk did not match the
+        # risk actually sent to MT5.
         projection = _project_lot_and_risk(symbol, entry_price, stop_loss, risk_percent, account_equity)
+        if projection['lot_size'] <= 0:
+            return False, (f"Calculated volume for {symbol} is below broker minimum; "
+                           "trade rejected rather than rounding risk upward")
+
+        initial_actual_risk_percent = projection['actual_risk_percent']
+        allowed, taper = portfolio_manager.check_exposure_limits(
+            symbol, initial_actual_risk_percent, state.narrative_stacks)
+        if not allowed:
+            return False, f"Portfolio currency exposure cap exceeded for {symbol}"
+
+        confidence_multiplier = ConfidenceController.get_risk_multiplier(
+            signal.get('confidence', 0.5))
+        effective_risk_target = risk_percent * min(1.0, max(0.0, float(taper))) * confidence_multiplier
+        if not math.isfinite(effective_risk_target) or effective_risk_target <= 0:
+            return False, "Effective risk budget is zero or invalid after portfolio/confidence controls"
+
+        # Re-project using the reduced target. This is the lot size that the
+        # execution function must use; a risk multiplier must change volume,
+        # not merely change a number in the validation log.
+        projection = _project_lot_and_risk(
+            symbol, entry_price, stop_loss, effective_risk_target, account_equity)
         pip_risk = projection['pip_risk']
         risk_amount = projection['actual_risk_amount']
         actual_risk_percent = projection['actual_risk_percent']
         if projection['lot_size'] <= 0:
-            return False, (f"Calculated volume for {symbol} is below broker minimum; "
+            return False, (f"Reduced risk budget for {symbol} is below broker minimum; "
                            "trade rejected rather than rounding risk upward")
+        if actual_risk_percent > config.MAX_RISK_PER_TRADE_PERCENT:
+            return False, (f"Trade risk {actual_risk_percent:.2f}% exceeds per-trade "
+                           f"limit {config.MAX_RISK_PER_TRADE_PERCENT}% after final sizing")
+
+        # Persist the exact target used by the validator so execution cannot
+        # silently rebuild a larger, untapered lot a few lines later.
+        signal['_validated_risk_percent'] = effective_risk_target
         if projection['lot_raw'] < projection['spec']['min_lot']:
             logger.info(
                 f"[RISK] {symbol}: ideal lot {projection['lot_raw']:.5f} < broker min "
                 f"{projection['spec']['min_lot']} -- real risk at min_lot is "
-                f"{actual_risk_percent:.2f}% vs intended {risk_percent:.2f}%"
+                f"{actual_risk_percent:.2f}% vs effective target {effective_risk_target:.2f}%"
             )
 
-        # Check 1: Single trade risk cap
-        if actual_risk_percent > config.MAX_RISK_PER_TRADE_PERCENT:
-            return False, f"Trade risk {actual_risk_percent:.2f}% exceeds per-trade limit {config.MAX_RISK_PER_TRADE_PERCENT}%"
-            
-        # PRO CHECK: Portfolio Correlation Limit (GAP 4)
-        allowed, taper = portfolio_manager.check_exposure_limits(symbol, actual_risk_percent, state.narrative_stacks)
-        if not allowed:
-            return False, f"Portfolio currency exposure cap exceeded for {symbol}"
-        if taper < 1.0:
-            actual_risk_percent *= taper
-            
-        # PRO CHECK: Narrative Confidence Global Control (GAP 3)
-        conf = signal.get('confidence', 0.5)
-        # Risk override
-        actual_risk_percent *= ConfidenceController.get_risk_multiplier(conf)
-            
-        # PRO CHECK: Narrative Stack Budget
+        # PRO CHECK: Narrative Stack Budget uses the actual broker-normalized
+        # risk, not the pre-taper target.
         if symbol in state.narrative_stacks and state.narrative_stacks[symbol]['status'] == 'ACTIVE':
             stack = state.narrative_stacks[symbol]
             if (stack['consumed_risk'] + actual_risk_percent) > stack['max_risk_pct']:
-                return False, f"Narrative risk budget exceeded. Consumed {stack['consumed_risk']:.2f}% / Max {stack['max_risk_pct']:.2f}%"
-        
+                return False, (f"Narrative risk budget exceeded. Consumed "
+                               f"{stack['consumed_risk']:.2f}% / Max {stack['max_risk_pct']:.2f}%")
+
         # Check 2: Would this trade exceed daily loss limit if it hits SL?
         if state.daily_start_equity > 0:
-            current_daily_loss_pct = abs(state.daily_pnl / state.daily_start_equity) * 100
+            current_daily_loss_pct = max(0.0, -state.daily_pnl) / state.daily_start_equity * 100
             potential_total_loss_pct = current_daily_loss_pct + actual_risk_percent
             
             if potential_total_loss_pct > config.MAX_DAILY_LOSS_PERCENT:
@@ -3245,13 +3260,11 @@ def validate_trade_risk(signal: Dict, account_equity: float) -> Tuple[bool, str]
              else:
                 return False, f"Pip risk {pip_risk:.1f} exceeds maximum {max_pip_risk} pips"
         
-        # All checks passed
-        # Ensure we record this in the stack manager
-        tick = mt5.symbol_info_tick(symbol)
-        if tick and 'narrative' in signal:
-             state.register_stack_trade(symbol, signal['narrative'], actual_risk_percent, tick.ask if signal['direction'] == 'BUY' else tick.bid, signal.get('regime', 'UNKNOWN'))
-            
-        logger.info(f"[RISK CHECK] Trade validated: Risk={actual_risk_percent:.2f}%, Pips={pip_risk:.1f}, Amount=${risk_amount:.2f}")
+        # Validation must be side-effect free: a rejected/failed order must
+        # not consume narrative-stack capacity. The stack is registered only
+        # after MT5 confirms an executed position in place_intraday_trade().
+        logger.info(f"[RISK CHECK] Trade validated: Risk={actual_risk_percent:.2f}%, "
+                    f"Pips={pip_risk:.1f}, Amount=${risk_amount:.2f}")
         return True, "Risk within acceptable limits"
         
     except Exception as e:
@@ -3431,7 +3444,9 @@ def place_intraday_trade(signal: Dict, account_equity: float):
         _risk_mult_vol = signal.get('risk_mult_vol')
         if _risk_mult_vol is None:
             _risk_mult_vol = volatility_scaled_risk_multiplier(symbol)
-        risk_percent = state.current_risk_percent * signal.get('risk_multiplier', 1.0) * _risk_mult_vol
+        risk_percent = signal.get('_validated_risk_percent')
+        if risk_percent is None:
+            risk_percent = state.current_risk_percent * signal.get('risk_multiplier', 1.0) * _risk_mult_vol
         # RISK-FIX: same projection validate_trade_risk() already used a
         # few lines up (line ~2944) to decide whether this trade was even
         # allowed through -- computed via the same shared helper so sizing
@@ -3443,6 +3458,12 @@ def place_intraday_trade(signal: Dict, account_equity: float):
         pip_risk = projection['pip_risk']
         lot_size = projection['lot_size']
         risk_amount = projection['actual_risk_amount']
+        actual_risk_percent = projection['actual_risk_percent']
+        if lot_size <= 0 or actual_risk_percent > config.MAX_RISK_PER_TRADE_PERCENT:
+            logger.warning(f"[RISK VETO] {symbol}: execution-time sizing exceeds risk cap "
+                           f"({actual_risk_percent:.3f}%).")
+            return False
+        risk_percent = actual_risk_percent
         # validate_trade_risk() rejects zero-volume projections before this
         # point; never round an unaffordable request up to broker min_lot.
         logger.info(f"[LOT] {symbol}: risk=${risk_amount:.2f} "
@@ -3522,7 +3543,11 @@ def place_intraday_trade(signal: Dict, account_equity: float):
                 'journal': signal.get('journal'),
             }
             
-            portfolio_manager.add_exposure(symbol, risk_percent)
+            portfolio_manager.add_exposure(symbol, actual_risk_percent)
+            if 'narrative' in signal:
+                state.register_stack_trade(
+                    symbol, signal['narrative'], actual_risk_percent, entry_price,
+                    signal.get('regime', 'UNKNOWN'))
             state.position_open_times[ticket] = datetime.now(timezone.utc)
             state.daily_trades += 1
             
