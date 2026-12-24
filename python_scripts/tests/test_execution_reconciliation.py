@@ -16,6 +16,7 @@ from execution_reconciliation import (
 class FakeMT5:
     TRADE_RETCODE_DONE = 10009
     TRADE_RETCODE_DONE_PARTIAL = 10010
+    TRADE_RETCODE_REJECT = 10006
 
     def __init__(self, deals=None, positions=None, raise_history=False, raise_positions=False):
         self.deals = deals
@@ -41,10 +42,17 @@ def test_null_result_is_unknown():
 
 def test_rejected_result_is_not_a_fill():
     outcome = classify_market_order_result(
-        SimpleNamespace(retcode=10006, order=0, deal=0), FakeMT5()
+        SimpleNamespace(retcode=FakeMT5.TRADE_RETCODE_REJECT, order=0, deal=0), FakeMT5()
     )
     assert outcome.status == ExecutionStatus.REJECTED
     assert outcome.position_ticket is None
+
+
+def test_timeout_or_unknown_retcode_is_not_a_clean_rejection():
+    outcome = classify_market_order_result(
+        SimpleNamespace(retcode=10012, order=511, deal=0), FakeMT5()
+    )
+    assert outcome.status == ExecutionStatus.UNKNOWN
 
 
 def test_full_fill_requires_deal_identity():
