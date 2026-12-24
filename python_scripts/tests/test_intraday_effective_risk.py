@@ -61,3 +61,13 @@ def test_daily_loss_projection_does_not_count_daily_profit_as_loss():
         "\ndef ai_validate_intraday_trade(",
     )
     assert "max(0.0, -state.daily_pnl)" in body
+
+def test_intraday_order_requires_successful_mt5_preflight():
+    body = _function_body(
+        SOURCE,
+        "def place_intraday_trade(",
+        "\\n# =============================================================================\\n# POSITION MANAGEMENT",
+    )
+    assert "check = mt5.order_check(request)" in body
+    assert 'getattr(check, "retcode", None) != 0' in body
+    assert body.index("mt5.order_check(request)") < body.index("mt5.order_send(request)")
