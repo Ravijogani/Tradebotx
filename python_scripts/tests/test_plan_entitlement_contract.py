@@ -6,6 +6,7 @@ REPO = ROOT.parent
 ACCESS = (REPO / "supabase/functions/_shared/plan-access.ts").read_text(encoding="utf-8")
 START = (REPO / "supabase/functions/start-trading-bot/index.ts").read_text(encoding="utf-8")
 TRIGGER = (REPO / "supabase/functions/trigger-bot/index.ts").read_text(encoding="utf-8")
+STRATEGY_UI = (REPO / "src/components/dashboard/StrategySelection.tsx").read_text(encoding="utf-8")
 RLS = (REPO / "supabase/migrations/20261225090000_plan_entitlement_hierarchy_and_expiry.sql").read_text(encoding="utf-8")
 UI = (REPO / "src/components/dashboard/StrategySelection.tsx").read_text(encoding="utf-8")
 
@@ -53,6 +54,15 @@ def test_free_plan_partner_broker_limit_is_enforced_by_worker_endpoint():
     assert "strategyAccess.planType === 'free'" in TRIGGER
     assert "['XM', 'Vantage', 'PepperStone']" in TRIGGER
     assert "Free plan requires an approved partner broker" in TRIGGER
+
+
+def test_duplicate_start_requests_are_blocked_and_transitional_states_are_visible():
+    assert "existingState" in START
+    assert "existingState?.status === 'starting'" in START
+    assert "already starting" in START
+    assert "isStrategyBusy" in STRATEGY_UI
+    assert '"stopping"' in STRATEGY_UI
+    assert "Starting" in STRATEGY_UI
 
 
 def main():
