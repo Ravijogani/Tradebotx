@@ -9215,6 +9215,12 @@ def execute_aox_layer(symbol: str, direction: str, entry_price: float,
             logger.critical(f"[AOX HALT] unresolved account execution: {_execution_latch}")
             return 0
 
+        _account = mt5.account_info()
+        _hedging_mode = getattr(mt5, 'ACCOUNT_MARGIN_MODE_RETAIL_HEDGING', 2)
+        if _account is None or getattr(_account, 'margin_mode', None) != _hedging_mode:
+            logger.error(f"[AOX HALT] {symbol}: execution requires a hedging account")
+            return 0
+
         result = mt5.order_send(request)
         _aox_execution = classify_market_order_result(result, mt5)
         if _aox_execution.status not in (ExecutionStatus.FILLED, ExecutionStatus.PARTIALLY_FILLED):
@@ -9300,7 +9306,7 @@ def execute_aox_layer(symbol: str, direction: str, entry_price: float,
                 'metadata': {'layer': layer_name, 'risk_fraction': risk_fraction,
                              'journal': journal},
             })
-            return result.order
+            return ticket
         else:
             logger.warning(f"[AOX {layer_name}] {symbol}: failed retcode={result.retcode if result else 'None'}")
     except Exception as e:
