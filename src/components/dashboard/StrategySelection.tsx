@@ -100,21 +100,30 @@ export const StrategySelection = () => {
       setSetupApproved(true);
 
       // Get user's plan
-      const { data: subscription } = await supabase
+      const { data: subscription, error: subscriptionError } = await supabase
         .from("user_subscriptions")
         .select("plans(plan_type)")
         .eq("user_id", user.id)
         .single();
 
-      const planType = subscription?.plans?.plan_type || "free";
+      if (subscriptionError) throw subscriptionError;
+      const planType = subscription?.plans?.plan_type;
+      const planRanks: Record<string, number> = { free: 0, pro: 1, enterprise: 2 };
+      if (!planType || !(planType in planRanks)) {
+        throw new Error("Your subscription plan could not be verified. Please contact support.");
+      }
       setUserPlan(planType);
 
-      // Get available strategies for user's plan
+      // Higher plans inherit the strategy catalogue of lower tiers.
+      const allowedPlanTypes = ["free", "pro", "enterprise"].slice(0, planRanks[planType] + 1);
+
+      // This is only a presentation filter. The Edge Functions independently
+      // enforce the same entitlement before any worker can be started.
       const { data: strategiesData, error: strategiesError } = await supabase
         .from("strategies")
         .select("*")
         .eq("is_active", true)
-        .or(`plan_type.eq.${planType},plan_type.eq.free`);
+        .in("plan_type", allowedPlanTypes);
 
       if (strategiesError) throw strategiesError;
       setStrategies(strategiesData || []);
