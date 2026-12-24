@@ -34,66 +34,87 @@ serve(async (req) => {
 
     console.log(`Bot ${action} request from user ${user.id} for strategy ${strategyId}`);
 
-    // Get user setup
-    const { data: setup, error: setupError } = await supabaseClient
-      .from('user_setup')
-      .select('admin_approved, mt5_account, mt5_password, mt5_server, account_size, risk_per_trade, max_positions, telegram_chat_id')
-      .eq('user_id', user.id)
-      .single();
-
-    if (setupError) throw setupError;
-
-    if (!setup?.admin_approved) {
-      throw new Error('Account setup not approved');
+    if (!strategyId) {
+      throw new Error('Strategy ID is required');
     }
 
-    // Get strategy details including python script path
-    const { data: strategy, error: strategyError } = await supabaseClient
-      .from('strategies')
-      .select('python_script_path')
-      .eq('id', strategyId)
-      .single();
+    // STOP is an emergency/control-plane action. It must not depend on a
+    // working MT5 password, setup approval, credential decryption or strategy
+    // metadata. Otherwise a user can be prevented from stopping a bot by the
+    // very credential failure that should make them stop it.
+    let botConfig: any;
+    if (action === 'stop') {
+      botConfig = {
+        user_id: user.id,
+        strategy_id: strategyId,
+        action: 'stop',
+      };
+    } else {
+      // Start requests require an approved setup and complete credentials.
+      const { data: setup, error: setupError } = await supabaseClient
+        .from('user_setup')
+        .select('admin_approved, mt5_account, mt5_password, mt5_server, account_size, risk_per_trade, max_positions, telegram_chat_id')
+        .eq('user_id', user.id)
+        .single();
 
-    if (strategyError) {
-      console.warn('Could not fetch strategy details:', strategyError);
+      if (setupError) throw setupError;
+      if (!setup?.admin_approved) {
+        throw new Error('Account setup not approved');
+      }
+      if (!setup.mt5_account || !setup.mt5_password || !setup.mt5_server) {
+        throw new Error('MT5 configuration is incomplete');
+      }
+
+      // Missing strategy metadata must never silently launch the scalping
+      // engine for an unrelated or misconfigured strategy.
+      const { data: strategy, error: strategyError } = await supabaseClient
+        .from('strategies')
+        .select('python_script_path')
+        .eq('id', strategyId)
+        .single();
+
+      if (strategyError || !strategy?.python_script_path) {
+        throw new Error('Strategy has no valid trading-engine mapping. Please contact support.');
+      }
+
+      const scriptPath = strategy.python_script_path;
+      const allowedScripts = new Set([
+        'hybrid_trading_bot_multiuser.py',
+        'intraday.py',
+        'structural_swing_pro.py',
+      ]);
+      if (!allowedScripts.has(scriptPath)) {
+        throw new Error('Strategy is mapped to an unsupported trading engine.');
+      }
+
+      // No plaintext fallback: credentials must decrypt successfully.
+      let decryptedPassword: string;
+      try {
+        decryptedPassword = await decrypt(setup.mt5_password);
+      } catch (decryptError) {
+        console.error('Failed to decrypt MT5 password:', decryptError);
+        throw new Error('Failed to decrypt MT5 credentials. Please update your MT5 password in Settings and try again.');
+      }
+
+      botConfig = {
+        user_id: user.id,
+        strategy_id: strategyId,
+        strategy_name: strategyName,
+        script_path: scriptPath,
+        mt5_account: setup.mt5_account,
+        mt5_password: decryptedPassword,
+        mt5_server: setup.mt5_server,
+        account_size: setup.account_size,
+        risk_per_trade: setup.risk_per_trade,
+        max_positions: setup.max_positions || 3,
+        telegram_chat_id: setup.telegram_chat_id,
+        telegram_bot_token: Deno.env.get('TELEGRAM_BOT_TOKEN'),
+        supabase_url: Deno.env.get('SUPABASE_URL'),
+        supabase_service_key: Deno.env.get('SUPABASE_SERVICE_ROLE_KEY'),
+        gemini_api_key: Deno.env.get('GEMINI_API_KEY'),
+        action: action,
+      };
     }
-
-    // Map strategy to the correct Python script
-    const scriptPath = strategy?.python_script_path || 'hybrid_trading_bot_multiuser.py';
-    console.log(`Strategy ${strategyName} will use script: ${scriptPath}`);
-
-    // Decrypt MT5 password before sending to the bot manager. There is
-    // deliberately no plaintext fallback here: a password that fails to
-    // decrypt is never forwarded as-is (that would ship an unencrypted
-    // credential to the bot manager). The user must re-save their MT5
-    // credentials via Settings so it gets re-encrypted with the current key.
-    let decryptedPassword: string;
-    try {
-      decryptedPassword = await decrypt(setup.mt5_password);
-    } catch (decryptError) {
-      console.error('Failed to decrypt MT5 password:', decryptError);
-      throw new Error('Failed to decrypt MT5 credentials. Please update your MT5 password in Settings and try again.');
-    }
-
-    // Prepare bot configuration with script path
-    const botConfig = {
-      user_id: user.id,
-      strategy_id: strategyId,
-      strategy_name: strategyName,
-      script_path: scriptPath,
-      mt5_account: setup.mt5_account,
-      mt5_password: decryptedPassword,
-      mt5_server: setup.mt5_server,
-      account_size: setup.account_size,
-      risk_per_trade: setup.risk_per_trade,
-      max_positions: setup.max_positions || 3,
-      telegram_chat_id: setup.telegram_chat_id,
-      telegram_bot_token: Deno.env.get('TELEGRAM_BOT_TOKEN'),
-      supabase_url: Deno.env.get('SUPABASE_URL'),
-      supabase_service_key: Deno.env.get('SUPABASE_SERVICE_ROLE_KEY'),
-      gemini_api_key: Deno.env.get('GEMINI_API_KEY'),
-      action: action
-    };
 
     // Send command to AWS Lightsail bot manager
     const LIGHTSAIL_BOT_MANAGER_URL = Deno.env.get('LIGHTSAIL_BOT_MANAGER_URL');
