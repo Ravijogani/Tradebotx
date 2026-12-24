@@ -64,19 +64,15 @@ PLATFORM_MAX_WEEKLY_LOSS_PERCENT: float = 10.0
 PLATFORM_MAX_DRAWDOWN_PERCENT: float = 10.0
 
 
-def validate_demo_account(account_info: Any, allow_live: Optional[bool] = None) -> Tuple[bool, str]:
+def validate_demo_account(account_info: Any) -> Tuple[bool, str]:
     """
-    Fail-closed account-mode gate for the demo forward-testing phase.
+    Hard demo-only account-mode gate for the forward-testing release.
 
-    MetaTrader 5 account trade modes are DEMO=0, CONTEST=1, REAL=2.
-    Live trading is denied by default. It can only be enabled deliberately
-    by setting TRADEBOTX_ALLOW_LIVE_TRADING=1 in the worker environment.
-    Missing account metadata is never treated as a demo account.
+    MT5 account trade modes are DEMO=0, CONTEST=1, REAL=2. This build
+    intentionally has no environment-variable or caller override: real and
+    contest accounts are rejected until a separately reviewed release
+    explicitly changes the operating policy. Missing metadata fails closed.
     """
-    if allow_live is None:
-        allow_live = os.environ.get("TRADEBOTX_ALLOW_LIVE_TRADING", "").strip() == "1"
-    if allow_live:
-        return True, "live trading explicitly enabled by operator configuration"
     if account_info is None:
         return False, "MT5 account information is unavailable"
     trade_mode = getattr(account_info, "trade_mode", None)
