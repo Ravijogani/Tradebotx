@@ -11,7 +11,6 @@ import { OTPVerification } from "@/components/auth/OTPVerification";
 import logo from "@/assets/tradebotx-logo.png";
 import logoWhite from "@/assets/tradebotx-logo-white.png";
 import { useTheme } from "@/components/theme-provider";
-import { Checkbox } from "@/components/ui/checkbox";
 
 const Login = () => {
   const [loading, setLoading] = useState(false);
@@ -19,7 +18,6 @@ const Login = () => {
   const [otpType, setOtpType] = useState<"login" | "signup">("login");
   const [showForgotPassword, setShowForgotPassword] = useState(false);
   const [userEmail, setUserEmail] = useState("");
-  const [rememberMe, setRememberMe] = useState(false);
   const [formData, setFormData] = useState({
     email: "",
     password: "",
@@ -304,20 +302,6 @@ const Login = () => {
                 onChange={(e) => setFormData({ ...formData, password: e.target.value })}
                 required
               />
-            </div>
-
-            <div className="flex items-center space-x-2">
-              <Checkbox
-                id="remember"
-                checked={rememberMe}
-                onCheckedChange={(checked) => setRememberMe(checked as boolean)}
-              />
-              <label
-                htmlFor="remember"
-                className="text-sm font-medium leading-none peer-disabled:cursor-not-allowed peer-disabled:opacity-70"
-              >
-                Remember me
-              </label>
             </div>
 
             <Button type="submit" className="w-full bg-gradient-hero shadow-glow" disabled={loading}>
