@@ -3,6 +3,7 @@ import { createClient } from "npm:@supabase/supabase-js@2";
 import { decrypt } from "../_shared/crypto-utils.ts";
 
 import { corsHeaders } from "../_shared/cors.ts";
+import { assertStrategyAccess } from "../_shared/plan-access.ts";
 
 serve(async (req) => {
   if (req.method === 'OPTIONS') {
@@ -25,7 +26,7 @@ serve(async (req) => {
       throw new Error('Not authenticated');
     }
 
-    const { action, strategyId, strategyName } = await req.json();
+    const { action, strategyId } = await req.json();
 
     const ALLOWED_ACTIONS = new Set(['start', 'stop']);
     if (!ALLOWED_ACTIONS.has(action)) {
@@ -50,6 +51,12 @@ serve(async (req) => {
         action: 'stop',
       };
     } else {
+      // This lower-level function can be invoked directly, so repeat the
+      // server-side entitlement check here rather than trusting the caller.
+      const strategyAccess = await assertStrategyAccess(supabaseClient, user.id, strategyId);
+      const strategyName = strategyAccess.strategyName;
+      const scriptPath = strategyAccess.scriptPath;
+
       // Start requests require an approved setup and complete credentials.
       const { data: setup, error: setupError } = await supabaseClient
         .from('user_setup')
@@ -63,28 +70,6 @@ serve(async (req) => {
       }
       if (!setup.mt5_account || !setup.mt5_password || !setup.mt5_server) {
         throw new Error('MT5 configuration is incomplete');
-      }
-
-      // Missing strategy metadata must never silently launch the scalping
-      // engine for an unrelated or misconfigured strategy.
-      const { data: strategy, error: strategyError } = await supabaseClient
-        .from('strategies')
-        .select('python_script_path')
-        .eq('id', strategyId)
-        .single();
-
-      if (strategyError || !strategy?.python_script_path) {
-        throw new Error('Strategy has no valid trading-engine mapping. Please contact support.');
-      }
-
-      const scriptPath = strategy.python_script_path;
-      const allowedScripts = new Set([
-        'hybrid_trading_bot_multiuser.py',
-        'intraday.py',
-        'structural_swing_pro.py',
-      ]);
-      if (!allowedScripts.has(scriptPath)) {
-        throw new Error('Strategy is mapped to an unsupported trading engine.');
       }
 
       // No plaintext fallback: credentials must decrypt successfully.
