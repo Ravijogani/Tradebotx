@@ -9206,7 +9206,13 @@ def execute_aox_layer(symbol: str, direction: str, entry_price: float,
                 f"{getattr(check, 'comment', '')})")
             return 0
 
+        _execution_latch = read_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER)
+        if _execution_latch or getattr(state, 'execution_uncertain', False):
+            logger.critical(f"[AOX HALT] unresolved account execution: {_execution_latch}")
+            return 0
+
         result = mt5.order_send(request)
+        ticket = getattr(result, 'order', None) if result else None
         if result and result.retcode == mt5.TRADE_RETCODE_DONE:
             logger.info(
                 f"[AOX {layer_name}] {symbol} {direction}: "
