@@ -108,6 +108,15 @@ export const SignupDialog = ({ open, onOpenChange, planName }: SignupDialogProps
 
       if (authError) throw authError;
 
+      // Keep signup un-authenticated until the custom email OTP is verified,
+      // even if Supabase Auth is later configured to return a session directly
+      // from signUp. A failed OTP delivery must never leave a bypass session.
+      await supabase.auth.signOut({ scope: 'local' });
+      const { data: signupSessionCheck, error: signupSessionError } = await supabase.auth.getSession();
+      if (signupSessionError || signupSessionCheck.session) {
+        throw new Error('Could not secure the new account before email verification. Please retry.');
+      }
+
       // Send OTP
       const { error: otpError } = await supabase.functions.invoke('send-otp', {
         body: {
