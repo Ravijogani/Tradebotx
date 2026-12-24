@@ -8163,38 +8163,29 @@ def calculate_verified_order_volume(symbol: str, direction: str, entry_price: fl
 
 def is_spread_safe(symbol: str, target_pips: float) -> bool:
     """
-    NOTE: This function is not currently called -- spread check is done
-    directly in place_ai_trade using raw price units (ask-bid vs abs(entry-sl)).
-    Kept for future use.
+    Legacy spread helper. The primary execution path uses symbol-specific and
+    raw-price spread gates, but this helper must remain safe if reused:
+    missing quotes, invalid target distances and exceptions reject the entry.
     """
     try:
+        target = float(target_pips)
+        if not math.isfinite(target) or target <= 0:
+            logger.warning(f"[SPREAD GATE] {symbol}: invalid target distance; rejecting")
+            return False
         tick = mt5.symbol_info_tick(symbol)
-        if not tick:
-            logger.warning(f"[EXEC] {symbol}: no tick data available")
+        if tick is None:
+            logger.warning(f"[SPREAD GATE] {symbol}: no tick data; rejecting")
             return False
-        
-        spread_points = tick.ask - tick.bid
-        
-        # If the target is 0 (error), default to True to avoid freezing, 
-        # but log a warning.
-        if target_pips <= 0: return True 
-
-        # Calculate the Ratio: Spread / Target
-        # Example: Spread 20, Target 50 = 0.4 (40%)
-        cost_ratio = spread_points / target_pips
-        
-        # Use the Configurable Limit
-        if cost_ratio > config.MAX_SPREAD_RATIO:
-            # OPTIONAL: Only log this every 100th time to stop spamming logs
-            # logger.warning(f"HIGH SPREAD {symbol}: Ratio {cost_ratio:.2f} > {config.MAX_SPREAD_RATIO}")
+        bid, ask = float(tick.bid), float(tick.ask)
+        if (not math.isfinite(bid) or not math.isfinite(ask)
+                or bid <= 0 or ask <= bid):
+            logger.warning(f"[SPREAD GATE] {symbol}: invalid quote; rejecting")
             return False
-            
-        return True
-    except Exception as e:
-        logger.error(f"Spread check error: {e}")
-        return True # Default to allow if check fails
-
-
+        cost_ratio = (ask - bid) / target
+        return math.isfinite(cost_ratio) and cost_ratio <= config.MAX_SPREAD_RATIO
+    except Exception as exc:
+        logger.error(f"[SPREAD GATE] {symbol}: validation failed; rejecting: {exc}")
+        return False
 
 
 def adapt_sl_tp_for_volatility(symbol: str, base_sl_multiplier: float, base_tp_multiplier: float) -> Tuple[float, float]:
