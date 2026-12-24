@@ -11,12 +11,12 @@ const plans = [
     period: "forever",
     description: "Perfect for beginners to explore algo trading",
     features: [
-      "1 Trading Strategy",
+      "1 Concurrent Trading Strategy",
       "Partner Brokers Only (XM, Vantage, PepperStone)",
-      "MT5 Integration with Encrypted Credentials",
+      "Single MT5 Account Connection with Encrypted Credentials",
       "Email & Telegram Notifications",
       "AI-Powered Onboarding Assistant",
-      "Basic Performance Analytics",
+      "Basic Performance Dashboard & Trade Tracking",
       "Trade Journal & P&L Reports",
       "Real-time Trade Tracking",
       "Community Support",
@@ -30,10 +30,10 @@ const plans = [
     period: "month",
     description: "For serious traders scaling their portfolio",
     features: [
-      "5 Trading Strategies (Multiple Concurrent Bots)",
+      "Up to 5 Concurrent Strategies",
       "Any MT5 Broker Supported",
-      "Advanced Risk Management Tools",
-      "AI-Generated Trading Insights",
+      "Platform Risk Guardrails & Trade Monitoring",
+      "AI-Assisted Trading Insights",
       "Priority Email & Telegram Alerts",
       "Advanced Analytics Dashboard",
       "Detailed Trade History & Reports",
@@ -51,19 +51,19 @@ const plans = [
     period: "month",
     description: "Maximum power for professional traders",
     features: [
-      "Unlimited Trading Strategies",
-      "Multi-Account Management",
-      "Custom Strategy Development",
-      "Dedicated Admin Dashboard Access",
-      "Advanced Bot Monitoring & Control",
-      "Custom Email Templates",
-      "Invoice Generation & Payment Tracking",
-      "User Role Management",
-      "Platform Settings Control",
-      "24/7 Dedicated Support",
-      "Dedicated Account Manager",
-      "Advanced Audit Logging",
-      "System Health Monitoring",
+      "Up to 999 Concurrent Strategies",
+      
+      
+      
+      "Extended Bot Monitoring & Audit Logs",
+      
+      
+      
+      
+      
+      
+      
+      
     ],
     cta: "Start 7-Day Free Trial",
     popular: false,
@@ -79,7 +79,7 @@ export const PricingSection = () => {
             Choose Your Trading Plan
           </h2>
           <p className="text-base sm:text-lg md:text-xl text-muted-foreground px-4">
-            Start free forever or try premium features with our risk-free trials. No credit card required.
+            Start on Free or try Pro and Enterprise for 7 days. No card is required at signup. Trading involves risk.
           </p>
         </div>
 
