@@ -226,7 +226,7 @@ def test_all_market_entry_engines_use_reconciliation_and_latch():
     ):
         source = (ROOT / filename).read_text(encoding="utf-8")
         start = source.index(signature)
-        next_def = source.find("\\ndef ", start + len(signature))
+        next_def = source.find("\ndef ", start + len(signature))
         body = source[start: next_def if next_def >= 0 else len(source)]
         assert "read_execution_latch(" in body, (filename, signature)
         assert "classify_market_order_result(" in body, (filename, signature)
@@ -236,7 +236,7 @@ def test_all_market_entry_engines_use_reconciliation_and_latch():
 def test_swappy_pending_entry_obeys_account_execution_latch():
     source = (ROOT / "hybrid_trading_bot_multiuser.py").read_text(encoding="utf-8")
     start = source.index("def place_swappy_pending_order(")
-    next_def = source.find("\\ndef ", start + 10)
+    next_def = source.find("\ndef ", start + 10)
     body = source[start: next_def if next_def >= 0 else len(source)]
     assert "read_execution_latch(" in body
 
