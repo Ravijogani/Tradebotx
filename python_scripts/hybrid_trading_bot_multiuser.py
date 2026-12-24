@@ -11656,6 +11656,11 @@ def place_swappy_pending_order(symbol: str, sw: dict, direction: str,
     # Checked against the broker rather than against state.swappy_pending: the
     # broker is the truth after a restart, and an order this bot forgot about
     # is exactly the one that would otherwise be duplicated.
+    _execution_latch = read_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER)
+    if _execution_latch or getattr(state, 'execution_uncertain', False):
+        logger.critical(f"[SWAPPY HALT] unresolved account execution: {_execution_latch}")
+        return False
+
     try:
         _existing = mt5.orders_get(symbol=symbol) or []
         _mine = [o for o in _existing if getattr(o, 'magic', None) == MAGIC_NUMBER]
