@@ -420,11 +420,11 @@ export const StrategySelection = () => {
                         ) : (
                           <Button
                             onClick={() => handleStopStrategy(userStrategy!.id, strategy.name)}
-                            disabled={isLoading}
+                            disabled={isLoading || userStrategy?.status === "stopping"}
                             variant="destructive"
                             className="gap-2"
                           >
-                            {isLoading ? (
+                            {isLoading || userStrategy?.status === "stopping" ? (
                               <>
                                 <Loader2 className="w-4 h-4 animate-spin" />
                                 Stopping...
