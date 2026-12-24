@@ -1024,6 +1024,17 @@ def place_swing_trade(signal: Dict, account_equity: float) -> bool:
             "type_time": mt5.ORDER_TIME_GTC,
             "type_filling": mt5.ORDER_FILLING_IOC,
         }
+        # Broker-side request validation before any order is submitted.
+        # The result of OrderCheck is not a guarantee that OrderSend fills.
+        check = mt5.order_check(request)
+        if check is None or getattr(check, "retcode", None) != 0:
+            logger.warning(
+                f"[ORDER CHECK VETO] {symbol}: "
+                f"{getattr(check, 'retcode', 'NO_RESULT')} "
+                f"{getattr(check, 'comment', '')}"
+            )
+            return False
+
         result = mt5.order_send(request)
         if not result or result.retcode != mt5.TRADE_RETCODE_DONE:
             logger.error(f"[ORDER FAILED] {symbol}: {result.comment if result else 'no result'} "
