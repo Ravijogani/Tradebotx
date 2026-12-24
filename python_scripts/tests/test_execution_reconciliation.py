@@ -77,6 +77,14 @@ def test_partial_fill_is_explicit():
     assert outcome.filled_volume == 0.07
 
 
+def test_fill_without_valid_execution_price_is_unreconciled():
+    outcome = classify_market_order_result(
+        SimpleNamespace(retcode=10009, order=512, deal=712, volume=0.1, price=0.0),
+        FakeMT5(),
+    )
+    assert outcome.status == ExecutionStatus.UNRECONCILED
+
+
 def test_fill_without_deal_is_unreconciled():
     outcome = classify_market_order_result(
         SimpleNamespace(retcode=10009, order=503, deal=0, volume=0.1, price=1.2),
