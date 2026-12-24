@@ -99,6 +99,7 @@ import session_opens
 import midnight_sd
 import decision_journal as dj
 import risk_limits
+from execution_reconciliation import (ExecutionStatus, classify_market_order_result, reconcile_market_order_position, read_execution_latch, write_execution_latch)
 import structure_tools as st
 from datetime import datetime, timezone, timedelta
 from typing import Dict, List, Optional, Tuple, Any
@@ -8236,6 +8237,11 @@ def place_ai_trade(local_signal: Dict, account_equity: float, current_daily_pnl:
         symbol = local_signal['symbol']
         direction = local_signal['direction']
         edge_score = local_signal.get('edge_score', 50.0)
+
+        _execution_latch = read_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER)
+        if _execution_latch or getattr(state, 'execution_uncertain', False):
+            logger.critical(f"[EXECUTION HALT] unresolved account execution: {_execution_latch}")
+            return "EXECUTION_UNCERTAIN"
         
         # Gap 4 FIX: MUST use orchestrated CapitalController risk
         if 'risk_percent_override' not in local_signal:
@@ -8595,9 +8601,57 @@ def place_ai_trade(local_signal: Dict, account_equity: float, current_daily_pnl:
             )
             return False
 
+        # Until strategy-specific netting allocation is implemented, this
+        # execution path requires hedging semantics for unambiguous ownership.
+        _account = mt5.account_info()
+        _hedging_mode = getattr(mt5, 'ACCOUNT_MARGIN_MODE_RETAIL_HEDGING', 2)
+        if _account is None or getattr(_account, 'margin_mode', None) != _hedging_mode:
+            logger.error("[EXECUTION HALT] primary scalping entry requires an MT5 hedging account")
+            return False
+
         result = mt5.order_send(request)
-        
-        if result and result.retcode == mt5.TRADE_RETCODE_DONE:
+        _execution = classify_market_order_result(result, mt5)
+        if _execution.status == ExecutionStatus.REJECTED:
+            mt5_err = mt5.last_error()
+            logger.error(f"[ORDER REJECTED] retcode={getattr(result, 'retcode', None)}, mt5_err={mt5_err}, comment={getattr(result, 'comment', '')}")
+            return "ORDER_FAILED"
+
+        if _execution.status in (ExecutionStatus.UNKNOWN, ExecutionStatus.UNRECONCILED):
+            state.execution_uncertain = True
+            _latched = write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, symbol, _execution.reason, _execution.order_ticket, _execution.deal_ticket, _execution.filled_volume)
+            logger.critical(f"[EXECUTION UNCERTAIN] {symbol}: {_execution.reason}; durable_latch={_latched}")
+            send_telegram_notification(f"<b>EXECUTION SAFETY HALT</b>\\n{symbol}: broker response could not be reconciled. All new entries are blocked pending manual broker review.")
+            return "EXECUTION_UNCERTAIN"
+
+        _execution = reconcile_market_order_position(mt5, _execution, symbol, MAGIC_NUMBER)
+        if _execution.status == ExecutionStatus.UNRECONCILED:
+            state.execution_uncertain = True
+            _latched = write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, symbol, _execution.reason, _execution.order_ticket, _execution.deal_ticket, _execution.filled_volume)
+            logger.critical(f"[POSITION RECONCILIATION HALT] {symbol}: {_execution.reason}; durable_latch={_latched}")
+            send_telegram_notification(f"<b>EXECUTION SAFETY HALT</b>\\n{symbol}: fill reported but position identity could not be confirmed. Manual broker reconciliation required.")
+            return "EXECUTION_UNCERTAIN"
+
+        ticket = _execution.position_ticket
+        if not ticket:
+            state.execution_uncertain = True
+            write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, symbol, "reconciled fill did not produce a position ticket", _execution.order_ticket, _execution.deal_ticket, _execution.filled_volume)
+            return "EXECUTION_UNCERTAIN"
+
+        _requested_volume = float(lot_size)
+        lot_size = float(_execution.filled_volume)
+        if _requested_volume <= 0 or lot_size > _requested_volume + 1e-9:
+            state.execution_uncertain = True
+            write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, symbol, "broker fill volume exceeds submitted volume", _execution.order_ticket, _execution.deal_ticket, lot_size)
+            return "EXECUTION_UNCERTAIN"
+        if _execution.status == ExecutionStatus.PARTIALLY_FILLED:
+            _fill_ratio = lot_size / _requested_volume
+            actual_risk_pct *= _fill_ratio
+            actual_risk_dollars *= _fill_ratio
+            logger.warning(f"[PARTIAL FILL] {symbol}: requested={_requested_volume}, filled={lot_size}; residual is not retried automatically")
+        if _execution.fill_price:
+            final_entry = float(_execution.fill_price)
+
+        if _execution.status in (ExecutionStatus.FILLED, ExecutionStatus.PARTIALLY_FILLED):
             sl_dist_pts = abs(final_entry - sl)
             spread_at_open = tick_final.ask - tick_final.bid
             rr_ratio = abs(tp - final_entry) / sl_dist_pts if sl_dist_pts > 0 else 0
@@ -8628,7 +8682,7 @@ def place_ai_trade(local_signal: Dict, account_equity: float, current_daily_pnl:
                 f"Portfolio risk: ~{_portfolio_pct:.1f}% | Equity: ${account_equity:.2f}"
             )
             async_logger.log_trade_async({
-                'timestamp': datetime.utcnow().isoformat(), 'ticket': result.order, 'symbol': symbol,
+                'timestamp': datetime.utcnow().isoformat(), 'ticket': ticket, 'symbol': symbol,
                 'direction': direction, 'entry_price': request['price'], 'stop_loss': sl,
                 # BUG FIX: this was hardcoded 'EDGE_ENGINE' for every trade that flows
                 # through this shared pipeline -- i.e. BOTH Shaakuni SSM and EMA Scalp
@@ -8698,7 +8752,7 @@ def place_ai_trade(local_signal: Dict, account_equity: float, current_daily_pnl:
             # Pass Edge parameters into state management
             _strat_t = local_signal.get('strategy_type', 'GENERIC')
             _aox_fib = local_signal.get('aox_fib', None)   # SD levels for AOX TP management
-            state.open_positions[result.order] = {
+            state.open_positions[ticket] = {
                 'params': {
                     'sl':            sl,
                     'tp':            tp,
@@ -9173,7 +9227,7 @@ def execute_aox_layer(symbol: str, direction: str, entry_price: float,
             state.daily_trades += 1
             # Store strategy_type in open_positions so manage_all_positions routes correctly
             if not hasattr(state, 'open_positions'): state.open_positions = {}
-            state.open_positions[result.order] = {
+            state.open_positions[ticket] = {
                 'params': {
                     'sl': sl, 'tp': tp, 'initial_sl': sl,
                     'entry_price': price, 'symbol': symbol,
@@ -9199,7 +9253,7 @@ def execute_aox_layer(symbol: str, direction: str, entry_price: float,
             # update_closed_trades() needs no changes since it already closes out
             # anything present in state.open_positions generically by ticket.
             async_logger.log_trade_async({
-                'timestamp': datetime.utcnow().isoformat(), 'ticket': result.order, 'symbol': symbol,
+                'timestamp': datetime.utcnow().isoformat(), 'ticket': ticket, 'symbol': symbol,
                 'direction': direction, 'entry_price': price, 'stop_loss': sl,
                 'take_profit': tp, 'lot_size': lot_size, 'strategy_name': 'AOX',
                 # Decision journal for this AOX layer (decision_journal.py).
