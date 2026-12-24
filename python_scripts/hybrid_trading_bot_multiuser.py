@@ -11954,44 +11954,44 @@ def check_swappy_expirations():
                 # refresh the cycle snapshot so later close tracking sees it.
                 pos_ids.add(position_ticket)
                 if not hasattr(state, 'open_positions'): state.open_positions = {}
-                    state.open_positions[position_ticket] = {
-                        'params': {
-                            'sl': info.get('sl', 0.0), 'tp': info.get('tp', 0.0),
-                            'initial_sl': info.get('sl', 0.0),
-                            'entry_price': outcome.fill_price or info.get('entry_price', 0.0),
-                            'symbol': info['symbol'], 'strategy_type': 'SWAPPY',
-                            'open_time': time.time(), 'is_runner': False,
-                            'edge_score': 70.0, 'exit_aggressiveness': 'HOLD',
-                            **capture_entry_market_context(info['symbol']),
-                        }
-                    }
-                    state.swappy_triggered[position_ticket] = info
-                    async_logger.log_trade_async({
-                        'timestamp': datetime.utcnow().isoformat(),
-                        'ticket': position_ticket, 'symbol': info['symbol'],
-                        'direction': info['direction'],
+                state.open_positions[position_ticket] = {
+                    'params': {
+                        'sl': info.get('sl', 0.0), 'tp': info.get('tp', 0.0),
+                        'initial_sl': info.get('sl', 0.0),
                         'entry_price': outcome.fill_price or info.get('entry_price', 0.0),
-                        'stop_loss': info.get('sl', 0.0),
-                        'take_profit': info.get('tp', 0.0),
-                        'lot_size': outcome.filled_volume, 'strategy_name': 'SWAPPY_3C',
-                    })
-                    send_telegram_notification(
-                        f"<b>TRADE OPENED</b>\\n\\n"
-                        f"<b>{info['symbol']}</b> {info['direction']} | Strategy: SWAPPY_3C\\n"
-                        f"Entry: <code>{(outcome.fill_price or info.get('entry_price', 0.0)):.5f}</code>\\n"
-                        f"SL: <code>{info.get('sl', 0.0):.5f}</code>\\n"
-                        f"TP: <code>{info.get('tp', 0.0):.5f}</code>\\n"
-                        f"Lot: {outcome.filled_volume}")
-                    if outcome.status == ExecutionStatus.PARTIALLY_FILLED:
-                        logger.critical(
-                            f"[SWAPPY HALT] order {ticket} partially activated as "
-                            f"position {position_ticket}; residual/order state requires review"
-                        )
-                        write_execution_latch(
-                            DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER,
-                            info['symbol'], "Swappy pending order partially filled; operator review required",
-                            order_ticket=ticket, filled_volume=outcome.filled_volume,
-                        )
+                        'symbol': info['symbol'], 'strategy_type': 'SWAPPY',
+                        'open_time': time.time(), 'is_runner': False,
+                        'edge_score': 70.0, 'exit_aggressiveness': 'HOLD',
+                        **capture_entry_market_context(info['symbol']),
+                    }
+                }
+                state.swappy_triggered[position_ticket] = info
+                async_logger.log_trade_async({
+                    'timestamp': datetime.utcnow().isoformat(),
+                    'ticket': position_ticket, 'symbol': info['symbol'],
+                    'direction': info['direction'],
+                    'entry_price': outcome.fill_price or info.get('entry_price', 0.0),
+                    'stop_loss': info.get('sl', 0.0),
+                    'take_profit': info.get('tp', 0.0),
+                    'lot_size': outcome.filled_volume, 'strategy_name': 'SWAPPY_3C',
+                })
+                send_telegram_notification(
+                    f"<b>TRADE OPENED</b>\\n\\n"
+                    f"<b>{info['symbol']}</b> {info['direction']} | Strategy: SWAPPY_3C\\n"
+                    f"Entry: <code>{(outcome.fill_price or info.get('entry_price', 0.0)):.5f}</code>\\n"
+                    f"SL: <code>{info.get('sl', 0.0):.5f}</code>\\n"
+                    f"TP: <code>{info.get('tp', 0.0):.5f}</code>\\n"
+                    f"Lot: {outcome.filled_volume}")
+                if outcome.status == ExecutionStatus.PARTIALLY_FILLED:
+                    logger.critical(
+                        f"[SWAPPY HALT] order {ticket} partially activated as "
+                        f"position {position_ticket}; residual/order state requires review"
+                    )
+                    write_execution_latch(
+                        DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER,
+                        info['symbol'], "Swappy pending order partially filled; operator review required",
+                        order_ticket=ticket, filled_volume=outcome.filled_volume,
+                    )
             elif outcome.status == ExecutionStatus.REJECTED:
                 logger.info(f"[SWAPPY EXPIRED] order {ticket} ended without a fill")
             else:
