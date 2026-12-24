@@ -71,3 +71,22 @@ def test_intraday_order_requires_successful_mt5_preflight():
     assert "check = mt5.order_check(request)" in body
     assert 'getattr(check, "retcode", None) != 0' in body
     assert body.index("mt5.order_check(request)") < body.index("mt5.order_send(request)")
+
+
+def main():
+    tests = [value for name, value in globals().items()
+             if name.startswith("test_") and callable(value)]
+    failures = []
+    for test in tests:
+        try:
+            test()
+            print(f"PASS: {test.__name__}")
+        except Exception as exc:
+            failures.append((test.__name__, exc))
+            print(f"FAIL: {test.__name__}: {type(exc).__name__}: {exc}")
+    print(f"\\n{len(tests) - len(failures)} passed, {len(failures)} failed")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
