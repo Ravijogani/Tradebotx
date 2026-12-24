@@ -6,10 +6,10 @@ const supportChannels = [
   {
     icon: MessageCircle,
     title: "Telegram Support",
-    description: "Join our community for instant help",
+    description: "Use the Telegram channel for community questions and updates",
     action: "Join Now",
     link: "https://t.me/tradebotxsupport",
-    availability: "24/7 Community",
+    availability: "Community channel",
     color: "from-blue-500 to-cyan-500"
   },
   {
@@ -18,7 +18,7 @@ const supportChannels = [
     description: "Detailed assistance for complex issues",
     action: "Email Us",
     link: "mailto:tradebotxsuppo@gmail.com",
-    availability: "Response in 24-48h",
+    availability: "Response time may vary",
     color: "from-purple-500 to-pink-500"
   },
   {
@@ -33,10 +33,10 @@ const supportChannels = [
   {
     icon: Headphones,
     title: "Priority Support",
-    description: "Dedicated support for Pro & Enterprise",
+    description: "Check your plan details for the support options included",
     action: "Upgrade",
     link: "/pricing",
-    availability: "Within 4 hours",
+    availability: "Plan-dependent",
     color: "from-orange-500 to-red-500"
   }
 ];
@@ -46,7 +46,7 @@ const resources = [
   { title: "MT5 Setup Tutorial", link: "/docs#mt5-setup" },
   { title: "Trading Strategies Explained", link: "/docs#strategies" },
   { title: "Risk Management Best Practices", link: "/docs#risk-management" },
-  { title: "API Documentation", link: "/docs#api" },
+  { title: "Plan and Account Setup", link: "/docs#setup-guide" },
   { title: "Troubleshooting Common Issues", link: "/docs#troubleshooting" }
 ];
 
@@ -69,7 +69,7 @@ export const SupportContact = () => {
             </span>
           </h2>
           <p className="text-lg text-muted-foreground max-w-3xl mx-auto">
-            Get help from our team of trading experts and join a community of successful traders
+            Find setup guidance and support channels for your TradeBotX account
           </p>
         </div>
 
@@ -136,7 +136,7 @@ export const SupportContact = () => {
           <div className="text-center">
             <p className="font-semibold text-destructive mb-2">Need Urgent Help?</p>
             <p className="text-sm text-muted-foreground mb-4">
-              For critical trading issues or bot malfunctions, contact us immediately via Telegram or use the emergency stop button in your dashboard.
+              If a bot behaves unexpectedly, stop it from the dashboard and verify open positions and pending orders directly in your MT5 terminal. Stopping a bot does not guarantee that existing positions are closed.
             </p>
             <Button asChild variant="destructive" size="sm">
               <a href="https://t.me/tradebotxsupport" target="_blank" rel="noopener noreferrer">
