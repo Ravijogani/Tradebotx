@@ -26,7 +26,7 @@ serve(async (req) => {
       throw new Error('Not authenticated');
     }
 
-    const { action, strategyId } = await req.json();
+    const { action, strategyId, mt5AccountId } = await req.json();
 
     const ALLOWED_ACTIONS = new Set(['start', 'stop']);
     if (!ALLOWED_ACTIONS.has(action)) {
@@ -57,10 +57,10 @@ serve(async (req) => {
       const strategyName = strategyAccess.strategyName;
       const scriptPath = strategyAccess.scriptPath;
 
-      // Start requests require an approved setup and complete credentials.
+      // Validate setup approval separately from account credentials.
       const { data: setup, error: setupError } = await supabaseClient
         .from('user_setup')
-        .select('admin_approved, mt5_account, mt5_password, mt5_server, broker_name, account_size, risk_per_trade, max_positions, telegram_chat_id')
+        .select('admin_approved, risk_per_trade, max_positions, telegram_chat_id')
         .eq('user_id', user.id)
         .single();
 
@@ -68,15 +68,35 @@ serve(async (req) => {
       if (!setup?.admin_approved) {
         throw new Error('Account setup not approved');
       }
-      if (!setup.mt5_account || !setup.mt5_password || !setup.mt5_server) {
-        throw new Error('MT5 configuration is incomplete');
+      if (typeof mt5AccountId !== 'string' || !mt5AccountId) {
+        throw new Error('A selected MT5 account is required. Choose an active primary account and retry.');
       }
 
-      // Free-plan partner-broker access is enforced here, not just by the
-      // onboarding UI. Direct Edge Function calls cannot bypass this rule.
+      // Revalidate the exact account chosen during startup. Ownership, active
+      // status and primary status are checked server-side to prevent forged
+      // IDs, stale selections and cross-user account access.
+      const { data: selectedAccount, error: accountError } = await supabaseClient
+        .from('user_mt5_accounts')
+        .select('id, mt5_account, mt5_password, mt5_server, broker_name, account_size, is_active, is_primary')
+        .eq('id', mt5AccountId)
+        .eq('user_id', user.id)
+        .eq('is_active', true)
+        .eq('is_primary', true)
+        .maybeSingle();
+
+      if (accountError) throw accountError;
+      if (!selectedAccount) {
+        throw new Error('Selected MT5 account is no longer active or primary. Refresh Account Settings and retry.');
+      }
+      if (!selectedAccount.mt5_account || !selectedAccount.mt5_password || !selectedAccount.mt5_server) {
+        throw new Error('Selected MT5 account configuration is incomplete.');
+      }
+
+      // Free-plan partner-broker access is checked against the selected vault
+      // account, never a stale legacy setup value.
       if (
         strategyAccess.planType === 'free' &&
-        !['XM', 'Vantage', 'PepperStone'].includes(setup.broker_name || '')
+        !['XM', 'Vantage', 'PepperStone'].includes(selectedAccount.broker_name || '')
       ) {
         throw new Error('The Free plan requires an approved partner broker (XM, Vantage or PepperStone). Upgrade your plan to connect another broker.');
       }
@@ -84,10 +104,10 @@ serve(async (req) => {
       // No plaintext fallback: credentials must decrypt successfully.
       let decryptedPassword: string;
       try {
-        decryptedPassword = await decrypt(setup.mt5_password);
+        decryptedPassword = await decrypt(selectedAccount.mt5_password);
       } catch (decryptError) {
-        console.error('Failed to decrypt MT5 password:', decryptError);
-        throw new Error('Failed to decrypt MT5 credentials. Please update your MT5 password in Settings and try again.');
+        console.error('Failed to decrypt MT5 password for selected vault account');
+        throw new Error('Failed to decrypt MT5 credentials. Please update the selected MT5 account password and try again.');
       }
 
       botConfig = {
@@ -95,10 +115,10 @@ serve(async (req) => {
         strategy_id: strategyId,
         strategy_name: strategyName,
         script_path: scriptPath,
-        mt5_account: setup.mt5_account,
+        mt5_account: selectedAccount.mt5_account,
         mt5_password: decryptedPassword,
-        mt5_server: setup.mt5_server,
-        account_size: setup.account_size,
+        mt5_server: selectedAccount.mt5_server,
+        account_size: selectedAccount.account_size,
         risk_per_trade: setup.risk_per_trade,
         max_positions: setup.max_positions || 3,
         telegram_chat_id: setup.telegram_chat_id,
