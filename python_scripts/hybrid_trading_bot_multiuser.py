@@ -392,6 +392,11 @@ class CapitalController:
 
         risk = (self.base_risk * edge_mult * sess_agg * dd_adj * vol_scale *
                 exposure_mult * sym_perf_mult * pattern_mult * mi_vol_target_mult)
+        # A zero drawdown multiplier is a hard stop, not a tiny position.
+        # Applying the normal 0.25% minimum after dd_adj=0 silently re-enabled
+        # entries at the controller's 8% drawdown stop.
+        if dd_adj <= 0.0:
+            return 0.0
         return max(0.25, min(1.5, risk))  # Hard cap at 1.5% for scalping
 
     def allow_stacking(self, edge_score: float, regime: str, lifecycle: str) -> bool:
