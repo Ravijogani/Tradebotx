@@ -4634,7 +4634,14 @@ def intraday_trading_session():
                     logger.error("Failed to reconnect")
                     time.sleep(60)
                 continue
-                
+
+            demo_ok, demo_reason = risk_limits.validate_demo_account(account_info)
+            if not demo_ok:
+                logger.critical(f"[DEMO SAFETY] Runtime account-mode change detected: {demo_reason}; stopping engine.")
+                send_telegram_message(f"DEMO SAFETY STOP: {demo_reason}")
+                mt5.shutdown()
+                break
+
             # 2. Heartbeat (non-blocking -- never freeze scan loop)
             if time.time() - last_heartbeat >= config.HEARTBEAT_INTERVAL:
                 last_heartbeat = time.time()
