@@ -36,12 +36,28 @@ DECLARE
   v_expires_at TIMESTAMPTZ;
   v_random BIGINT;
   v_random_uuid UUID;
+  v_target_user_id UUID;
 BEGIN
   IF p_email IS NULL OR length(trim(p_email)) = 0 THEN
     RAISE EXCEPTION 'email is required';
   END IF;
   IF p_otp_type NOT IN ('signup', 'login', 'admin_login', 'forgot-password') THEN
     RAISE EXCEPTION 'unsupported OTP purpose';
+  END IF;
+
+  -- Do not issue administrative verification codes to non-admin addresses.
+  IF p_otp_type = 'admin_login' THEN
+    SELECT id INTO v_target_user_id
+    FROM auth.users
+    WHERE lower(email) = lower(trim(p_email))
+    LIMIT 1;
+
+    IF v_target_user_id IS NULL OR NOT public.has_role(v_target_user_id, 'admin') THEN
+      RAISE EXCEPTION 'Unable to process this request';
+    END IF;
+    IF p_user_id IS NULL THEN
+      p_user_id := v_target_user_id;
+    END IF;
   END IF;
 
   v_random_uuid := gen_random_uuid();
@@ -105,6 +121,19 @@ BEGIN
       AND expires_at > now()
       AND attempts < 5;
     RETURN false;
+  END IF;
+
+  -- Supabase password sign-in rejects users whose email_confirmed_at is
+  -- still NULL. The signup OTP is the email-verification proof, so confirm
+  -- the corresponding auth user in this same transaction before consuming it.
+  IF p_otp_type = 'signup' THEN
+    UPDATE auth.users
+    SET email_confirmed_at = COALESCE(email_confirmed_at, now())
+    WHERE lower(email) = lower(trim(p_email));
+
+    IF NOT FOUND THEN
+      RETURN false;
+    END IF;
   END IF;
 
   UPDATE public.user_otps SET verified = true WHERE id = v_id;
