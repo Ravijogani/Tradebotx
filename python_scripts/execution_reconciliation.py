@@ -50,11 +50,17 @@ def classify_market_order_result(result: Any, mt5_module: Any) -> ExecutionOutco
     deal_ticket = _positive_int(getattr(result, "deal", None))
 
     if retcode not in (done, partial):
+        # Only an explicit broker REJECT is definitive. Timeouts, connection
+        # failures, PLACED, and unfamiliar retcodes may have an asynchronous
+        # or uncertain server-side outcome; never classify those as a clean
+        # no-fill that callers may safely retry.
+        explicit_reject = getattr(mt5_module, "TRADE_RETCODE_REJECT", 10006)
+        status = ExecutionStatus.REJECTED if retcode == explicit_reject else ExecutionStatus.UNKNOWN
         return ExecutionOutcome(
-            ExecutionStatus.REJECTED,
+            status,
             order_ticket=order_ticket,
             deal_ticket=deal_ticket,
-            reason=f"broker rejected request (retcode={retcode!r})",
+            reason=f"non-fill/ambiguous broker response (retcode={retcode!r})",
         )
 
     try:
