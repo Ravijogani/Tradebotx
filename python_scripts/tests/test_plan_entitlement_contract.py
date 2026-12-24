@@ -1,0 +1,68 @@
+"""Static contract checks for server-side plan/strategy entitlements."""
+import pathlib
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+REPO = ROOT.parent
+ACCESS = (REPO / "supabase/functions/_shared/plan-access.ts").read_text(encoding="utf-8")
+START = (REPO / "supabase/functions/start-trading-bot/index.ts").read_text(encoding="utf-8")
+TRIGGER = (REPO / "supabase/functions/trigger-bot/index.ts").read_text(encoding="utf-8")
+RLS = (REPO / "supabase/migrations/20261225090000_plan_entitlement_hierarchy_and_expiry.sql").read_text(encoding="utf-8")
+UI = (REPO / "src/components/dashboard/StrategySelection.tsx").read_text(encoding="utf-8")
+
+
+def test_both_start_paths_enforce_shared_server_entitlements():
+    assert 'assertStrategyAccess' in START
+    assert 'assertStrategyAccess' in TRIGGER
+
+
+def test_subscription_expiry_and_trial_expiry_are_checked():
+    assert 'subscription.status === "trial"' in ACCESS
+    assert 'subscription.trial_ends_at' in ACCESS
+    assert 'subscription.subscription_ends_at' in ACCESS
+    assert 'subscription.status !== "active"' in ACCESS
+
+
+def test_plan_hierarchy_and_strategy_engine_allowlist_are_explicit():
+    assert 'free: 0' in ACCESS
+    assert 'pro: 1' in ACCESS
+    assert 'enterprise: 2' in ACCESS
+    assert '"hybrid_trading_bot_multiuser.py"' in ACCESS
+    assert '"intraday.py"' in ACCESS
+    assert '"structural_swing_pro.py"' in ACCESS
+
+
+def test_concurrent_strategy_limit_is_checked_server_side():
+    assert '.from("user_strategies")' in ACCESS
+    assert '.in("status", ["starting", "running"])' in ACCESS
+    assert 'count ?? 0' in ACCESS
+
+
+def test_rls_policy_inherits_lower_tier_strategy_catalogue_and_checks_expiry():
+    assert "p.plan_type = 'pro' AND strategies.plan_type IN ('free', 'pro')" in RLS
+    assert "p.plan_type = 'enterprise' AND strategies.plan_type IN ('free', 'pro', 'enterprise')" in RLS
+    assert "us.subscription_ends_at > now()" in RLS
+    assert "us.trial_ends_at > now()" in RLS
+
+
+def test_dashboard_uses_the_same_plan_inheritance_order():
+    assert 'const planOrder = ["free", "pro", "enterprise"] as const' in UI
+    assert '.in("plan_type", allowedPlanTypes)' in UI
+
+
+def main():
+    tests = [value for name, value in globals().items()
+             if name.startswith("test_") and callable(value)]
+    failures = []
+    for test in tests:
+        try:
+            test()
+            print(f"PASS: {test.__name__}")
+        except Exception as exc:
+            failures.append((test.__name__, exc))
+            print(f"FAIL: {test.__name__}: {type(exc).__name__}: {exc}")
+    print(f"\n{len(tests) - len(failures)} passed, {len(failures)} failed")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
