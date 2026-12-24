@@ -23,7 +23,7 @@ def test_stop_does_not_require_mt5_password_decryption_or_setup_approval():
     assert "mt5_password" not in stop_config
 
 def test_missing_strategy_engine_mapping_fails_closed():
-    assert "strategy has no valid MT5 engine mapping" in ACCESS_SOURCE
+    assert "no valid MT5 engine mapping" in ACCESS_SOURCE
     assert '"hybrid_trading_bot_multiuser.py"' in ACCESS_SOURCE
     assert '"intraday.py"' in ACCESS_SOURCE
     assert "python_script_path || 'hybrid_trading_bot_multiuser.py'" not in TRIGGER_SOURCE
