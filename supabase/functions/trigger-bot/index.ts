@@ -42,7 +42,7 @@ serve(async (req) => {
     // working MT5 password, setup approval, credential decryption or strategy
     // metadata. Otherwise a user can be prevented from stopping a bot by the
     // very credential failure that should make them stop it.
-    let botConfig: any;
+    let botConfig: Record<string, string | number | null | undefined>;
     if (action === 'stop') {
       botConfig = {
         user_id: user.id,
