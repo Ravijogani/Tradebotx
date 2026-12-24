@@ -4,7 +4,7 @@ import pathlib
 REPO = pathlib.Path(__file__).resolve().parents[2]
 SEND = (REPO / "supabase/functions/send-otp/index.ts").read_text(encoding="utf-8")
 VERIFY = (REPO / "supabase/functions/verify-otp/index.ts").read_text(encoding="utf-8")
-MIGRATION = (REPO / "supabase/migrations/20261225110000_lock_down_otp_verification.sql").read_text(encoding="utf-8")
+MIGRATION = (REPO / "supabase/migrations/20261225110001_lock_down_otp_verification.sql").read_text(encoding="utf-8")
 OTP_UI = (REPO / "src/components/auth/OTPVerification.tsx").read_text(encoding="utf-8")
 CONFIG = (REPO / "supabase/config.toml").read_text(encoding="utf-8")
 
