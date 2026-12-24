@@ -3,6 +3,7 @@ import pathlib
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
 LOGIN = (REPO / "src/pages/auth/Login.tsx").read_text(encoding="utf-8")
+SIGNUP = (REPO / "src/components/auth/SignupDialog.tsx").read_text(encoding="utf-8")
 SEND = (REPO / "supabase/functions/send-otp/index.ts").read_text(encoding="utf-8")
 VERIFY = (REPO / "supabase/functions/verify-otp/index.ts").read_text(encoding="utf-8")
 MIGRATION = (REPO / "supabase/migrations/20261225110001_lock_down_otp_verification.sql").read_text(encoding="utf-8")
@@ -74,6 +75,15 @@ def test_login_clears_temporary_session_before_sending_otp():
     send_otp = LOGIN.index("supabase.functions.invoke('send-otp'", signout)
     assert signout < session_check < send_otp
     assert "if (sessionCheckError || sessionCheck.session)" in LOGIN
+
+
+def test_signup_clears_any_auth_session_before_email_otp():
+    signup = SIGNUP.index("supabase.auth.signUp")
+    signout = SIGNUP.index("supabase.auth.signOut({ scope: 'local' })", signup)
+    session_check = SIGNUP.index("supabase.auth.getSession()", signout)
+    send_otp = SIGNUP.index("supabase.functions.invoke('send-otp'", signout)
+    assert signup < signout < session_check < send_otp
+    assert "if (signupSessionError || signupSessionCheck.session)" in SIGNUP
 
 def main():
     tests = [value for name, value in globals().items()
