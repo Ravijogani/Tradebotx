@@ -4,6 +4,7 @@ import pathlib
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 STOP_SOURCE = (ROOT.parent / "supabase/functions/stop-trading-bot/index.ts").read_text(encoding="utf-8")
 TRIGGER_SOURCE = (ROOT.parent / "supabase/functions/trigger-bot/index.ts").read_text(encoding="utf-8")
+ACCESS_SOURCE = (ROOT.parent / "supabase/functions/_shared/plan-access.ts").read_text(encoding="utf-8")
 
 
 def test_stop_requires_remote_confirmation_before_database_state_change():
