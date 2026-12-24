@@ -64,6 +64,8 @@ proj = intraday._project_lot_and_risk(
 )
 print(f"A1 normal EURUSDm: lot={proj['lot_size']}, intended%={proj['intended_risk_percent']:.3f}, "
       f"actual%={proj['actual_risk_percent']:.3f}")
+assert abs(proj['risk_per_lot'] - 100.0) < 1e-9, \
+    "A1 contract model must price a 0.001 EURUSD move as $100 per standard lot"
 assert abs(proj['actual_risk_percent'] - proj['intended_risk_percent']) < 0.05, \
     "A1 FAILED: normal-case actual risk should track intended risk closely"
 
