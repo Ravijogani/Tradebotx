@@ -3619,7 +3619,9 @@ def place_intraday_trade(signal: Dict, account_equity: float):
             if not _saved:
                 raise SystemExit("Intraday risk-cap latch persistence failed")
             return "EXECUTION_UNCERTAIN"
-            
+        risk_percent = actual_risk_percent
+
+        if _execution.status in (ExecutionStatus.FILLED, ExecutionStatus.PARTIALLY_FILLED):
             state.open_positions[ticket] = {
                 'symbol': symbol,
                 'direction': direction,
@@ -3665,12 +3667,7 @@ def place_intraday_trade(signal: Dict, account_equity: float):
             
             send_telegram_message(f" Trade opened: {symbol} {direction} | Lot: {lot_size}")
             return True
-            
-        else:
-            mt5_err = mt5.last_error()
-            logger.error(f"Trade failed: retcode={result.retcode if result else 'None'}, comment={result.comment if result else 'None'}, mt5_err={mt5_err}, request={request}")
-            return False
-            
+
     except Exception as e:
         logger.error(f"Error placing trade: {e}", exc_info=True)
         return False
