@@ -56,7 +56,7 @@ def test_all_mt5_engines_apply_demo_gate_during_initialization():
         source = (ROOT / filename).read_text(encoding="utf-8")
         assert source.count("risk_limits.validate_demo_account(account_info)") >= 2, filename
         assert "[DEMO SAFETY]" in source
-        assert "Runtime account-mode change detected" in source, filename, filename
+        assert "Runtime account-mode change detected" in source, filename
 
 
 def main():
