@@ -3899,9 +3899,16 @@ def manage_intraday_positions():
                                 mt5.ORDER_FILLING_RETURN
                             )
                         res_p = mt5.order_send(req_partial)
-                        if res_p and res_p.retcode == mt5.TRADE_RETCODE_DONE:
+                        _done_partial = getattr(mt5, 'TRADE_RETCODE_DONE_PARTIAL', 10010)
+                        if res_p and res_p.retcode in (mt5.TRADE_RETCODE_DONE, _done_partial):
                             pos_info['partial_closed'] = True
-                            logger.info(f"[PARTIAL TP] {symbol}: closed {close_half_volume} lots at {current_price:.5f} (R={r_multiple:.1f})")
+                            _filled_partial = float(getattr(res_p, 'volume', 0.0) or close_half_volume)
+                            _partial_status = "partially filled" if res_p.retcode == _done_partial else "filled"
+                            logger.info(
+                                f"[PARTIAL TP] {symbol}: {_partial_status} {_filled_partial:.4f} "
+                                f"of requested {close_half_volume:.4f} lots at {current_price:.5f} "
+                                f"(R={r_multiple:.1f})"
+                            )
                             # Move SL to breakeven after partial close
                             if not pos_info.get('breakeven_done'):
                                 if modify_position_sl(pos, entry_price):
