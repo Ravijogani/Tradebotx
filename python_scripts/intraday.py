@@ -3979,6 +3979,12 @@ def initialize_mt5() -> bool:
             return False
         
         account_info = mt5.account_info()
+        demo_ok, demo_reason = risk_limits.validate_demo_account(account_info)
+        if not demo_ok:
+            logger.critical(f"[DEMO SAFETY] {demo_reason}; refusing to start trading.")
+            mt5.shutdown()
+            return False
+        logger.info(f"[DEMO SAFETY] {demo_reason}")
         if account_info:
             logger.info(f"[OK] MT5 Connected | Account: {account_info.login} | Balance: ${account_info.balance:.2f}")
             
