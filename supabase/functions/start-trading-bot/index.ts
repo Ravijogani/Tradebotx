@@ -42,29 +42,18 @@ serve(async (req) => {
     // Verify user setup is approved
     const { data: setup, error: setupError } = await supabaseClient
       .from('user_setup')
-      .select('admin_approved, account_size, risk_per_trade, max_positions, telegram_chat_id')
+      .select('admin_approved, mt5_account, mt5_password, mt5_server, account_size, risk_per_trade, max_positions, telegram_chat_id')
       .eq('user_id', user.id)
       .single();
 
     if (setupError) throw setupError;
+
     if (!setup?.admin_approved) {
       throw new Error('Your account setup is not yet approved by admin');
     }
 
-    // The account manager is the canonical credential vault. Never start
-    // from stale MT5 fields on user_setup: they may point at a different
-    // terminal than the account the customer selected in the dashboard.
-    const { data: mt5Account, error: mt5AccountError } = await supabaseClient
-      .from('user_mt5_accounts')
-      .select('id, account_name, mt5_account, mt5_server, broker_name, account_size, is_primary, is_active')
-      .eq('user_id', user.id)
-      .eq('is_primary', true)
-      .eq('is_active', true)
-      .maybeSingle();
-
-    if (mt5AccountError) throw mt5AccountError;
-    if (!mt5Account?.id || !mt5Account.mt5_account || !mt5Account.mt5_server) {
-      throw new Error('No active primary MT5 account is connected. Add and verify an account in MT5 Account Management.');
+    if (!setup.mt5_account || !setup.mt5_password || !setup.mt5_server) {
+      throw new Error('MT5 configuration is incomplete');
     }
 
     // Check actual bot status from heartbeats (source of truth)
@@ -153,8 +142,8 @@ serve(async (req) => {
         .insert({
           user_id: user.id,
           strategy_id: strategyId,
-          initial_balance: mt5Account.account_size || setup.account_size || 10000,
-          current_balance: mt5Account.account_size || setup.account_size || 10000,
+          initial_balance: setup.account_size || 10000,
+          current_balance: setup.account_size || 10000,
           total_trades: 0,
           winning_trades: 0,
           losing_trades: 0,
@@ -189,8 +178,7 @@ serve(async (req) => {
       body: {
         action: 'start',
         strategyId,
-        strategyName,
-        mt5AccountId: mt5Account.id
+        strategyName
       }
     });
 
@@ -257,7 +245,7 @@ serve(async (req) => {
             userId: user.id,
             type: 'strategy_status',
             title: 'Bot starting',
-            message: `Strategy: ${strategyName}\nAccount: ${mt5Account.mt5_account}\nYou'll receive another notification when the bot is confirmed running.`,
+            message: `Strategy: ${strategyName}\nAccount: ${setup.mt5_account}\nYou'll receive another notification when the bot is confirmed running.`,
           }
         });
       } catch (telegramError) {
