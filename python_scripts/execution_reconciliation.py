@@ -274,3 +274,142 @@ def write_execution_latch(
             except OSError:
                 pass
         return False
+
+
+
+def reconcile_pending_order_activation(
+    mt5_module: Any,
+    order_ticket: int,
+    expected_symbol: str,
+    expected_magic: int,
+    expected_volume: float,
+    lookback_hours: int = 24,
+) -> ExecutionOutcome:
+    """Map a triggered pending order to its live position through deal.order.
+
+    Pending-order tickets are not position tickets. This function joins the
+    pending order to all of its opening deals, requires one unique position_id,
+    then verifies the exact live position. Missing/delayed history, multiple
+    position IDs, mismatched symbol/magic, or insufficient live volume fail
+    closed. Partial activation is reported explicitly; callers must not retry
+    the residual order automatically.
+    """
+    from datetime import datetime, timedelta, timezone
+
+    order_id = _positive_int(order_ticket)
+    try:
+        requested = float(expected_volume)
+    except (TypeError, ValueError, OverflowError):
+        requested = 0.0
+    if not order_id or not math.isfinite(requested) or requested <= 0:
+        return ExecutionOutcome(
+            ExecutionStatus.UNRECONCILED, order_ticket=order_id,
+            reason="invalid pending-order identity or requested volume",
+        )
+
+    try:
+        deals = mt5_module.history_deals_get(
+            datetime.now(timezone.utc) - timedelta(hours=max(1, int(lookback_hours))),
+            datetime.now(timezone.utc),
+        )
+    except Exception as exc:
+        return ExecutionOutcome(
+            ExecutionStatus.UNRECONCILED, order_ticket=order_id,
+            reason=f"pending-order deal history lookup failed ({type(exc).__name__})",
+        )
+    if deals is None:
+        return ExecutionOutcome(
+            ExecutionStatus.UNRECONCILED, order_ticket=order_id,
+            reason="pending-order deal history unavailable",
+        )
+
+    opening_entry = getattr(mt5_module, "DEAL_ENTRY_IN", 0)
+    matching = [
+        deal for deal in deals
+        if _positive_int(getattr(deal, "order", None)) == order_id
+        and getattr(deal, "entry", None) == opening_entry
+    ]
+    if not matching:
+        return ExecutionOutcome(
+            ExecutionStatus.UNRECONCILED, order_ticket=order_id,
+            reason="pending order disappeared but no opening deal is visible yet",
+        )
+
+    if any(
+        getattr(deal, "symbol", None) != expected_symbol
+        or getattr(deal, "magic", None) != expected_magic
+        for deal in matching
+    ):
+        return ExecutionOutcome(
+            ExecutionStatus.UNRECONCILED, order_ticket=order_id,
+            reason="pending-order deal symbol or magic mismatch",
+        )
+
+    position_ids = {
+        _positive_int(getattr(deal, "position_id", None)) for deal in matching
+    }
+    position_ids.discard(None)
+    if len(position_ids) != 1:
+        return ExecutionOutcome(
+            ExecutionStatus.UNRECONCILED, order_ticket=order_id,
+            reason="pending order maps to zero or multiple position IDs",
+        )
+    position_id = next(iter(position_ids))
+
+    try:
+        fill_volumes = [float(getattr(deal, "volume", 0.0) or 0.0) for deal in matching]
+        fill_prices = [float(getattr(deal, "price", 0.0) or 0.0) for deal in matching]
+    except (TypeError, ValueError, OverflowError):
+        fill_volumes, fill_prices = [], []
+    if (
+        not fill_volumes or any(not math.isfinite(v) or v <= 0 for v in fill_volumes)
+        or any(not math.isfinite(p) or p <= 0 for p in fill_prices)
+    ):
+        return ExecutionOutcome(
+            ExecutionStatus.UNRECONCILED, order_ticket=order_id,
+            reason="pending-order opening deals contain invalid volume or price",
+        )
+    filled = sum(fill_volumes)
+    average_price = sum(v * p for v, p in zip(fill_volumes, fill_prices)) / filled
+
+    try:
+        positions = mt5_module.positions_get(ticket=position_id)
+    except Exception as exc:
+        return ExecutionOutcome(
+            ExecutionStatus.UNRECONCILED, order_ticket=order_id,
+            filled_volume=filled, fill_price=average_price,
+            reason=f"pending-order position lookup failed ({type(exc).__name__})",
+        )
+    if not positions or len(positions) != 1:
+        return ExecutionOutcome(
+            ExecutionStatus.UNRECONCILED, order_ticket=order_id,
+            filled_volume=filled, fill_price=average_price,
+            reason="pending-order position is missing or ambiguous",
+        )
+
+    position = positions[0]
+    try:
+        live_volume = float(getattr(position, "volume", 0.0) or 0.0)
+    except (TypeError, ValueError, OverflowError):
+        live_volume = 0.0
+    if (
+        _positive_int(getattr(position, "ticket", None)) != position_id
+        or getattr(position, "symbol", None) != expected_symbol
+        or getattr(position, "magic", None) != expected_magic
+        or not math.isfinite(live_volume) or live_volume + 1e-9 < filled
+    ):
+        return ExecutionOutcome(
+            ExecutionStatus.UNRECONCILED, order_ticket=order_id,
+            filled_volume=filled, fill_price=average_price,
+            reason="live position does not match pending-order opening deals",
+        )
+
+    status = (
+        ExecutionStatus.PARTIALLY_FILLED
+        if filled + 1e-9 < requested else ExecutionStatus.FILLED
+    )
+    return ExecutionOutcome(
+        status=status, order_ticket=order_id, position_ticket=position_id,
+        filled_volume=filled, fill_price=average_price,
+        reason="pending order reconciled through opening deal order IDs",
+    )
