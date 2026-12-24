@@ -11950,8 +11950,10 @@ def check_swappy_expirations():
             )
             if outcome.status in (ExecutionStatus.FILLED, ExecutionStatus.PARTIALLY_FILLED):
                 position_ticket = outcome.position_ticket
-                if position_ticket in pos_ids:
-                    if not hasattr(state, 'open_positions'): state.open_positions = {}
+                # The helper performed a fresh exact-ticket positions_get;
+                # refresh the cycle snapshot so later close tracking sees it.
+                pos_ids.add(position_ticket)
+                if not hasattr(state, 'open_positions'): state.open_positions = {}
                     state.open_positions[position_ticket] = {
                         'params': {
                             'sl': info.get('sl', 0.0), 'tp': info.get('tp', 0.0),
@@ -11990,11 +11992,8 @@ def check_swappy_expirations():
                             info['symbol'], "Swappy pending order partially filled; operator review required",
                             order_ticket=ticket, filled_volume=outcome.filled_volume,
                         )
-                else:
-                    logger.critical(
-                        f"[SWAPPY HALT] reconciled position {position_ticket} is not visible "
-                        "in the current position snapshot; refusing to infer state"
-                    )
+            elif outcome.status == ExecutionStatus.REJECTED:
+                logger.info(f"[SWAPPY EXPIRED] order {ticket} ended without a fill")
             else:
                 # An expired/cancelled order has no opening deal. If the
                 # broker history is delayed or inconsistent, retain the
