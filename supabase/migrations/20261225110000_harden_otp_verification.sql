@@ -72,7 +72,56 @@ DECLARE
   v_email TEXT;
 BEGIN
   v_email := lower(trim(p_email));
-  IF v_email = '' OR p_otp_type NOT IN ('signup', 'login', 'admin_login', 'forgot-password') THEN
+  IF v_email IS NULL OR v_email = ''
+     OR p_otp_code IS NULL OR p_otp_code !~ '^[0-9]{6}
+
+  SELECT id, otp_code
+    INTO v_otp_id, v_expected_code
+  FROM public.user_otps
+  WHERE lower(email) = v_email
+    AND otp_type = p_otp_type
+    AND verified = false
+    AND expires_at > NOW()
+    AND attempts < 5
+  ORDER BY created_at DESC
+  LIMIT 1
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RETURN FALSE;
+  END IF;
+
+  UPDATE public.user_otps
+  SET attempts = attempts + 1
+  WHERE id = v_otp_id;
+
+  IF v_expected_code <> p_otp_code THEN
+    RETURN FALSE;
+  END IF;
+
+  UPDATE public.user_otps
+  SET verified = true
+  WHERE id = v_otp_id;
+
+  -- Supabase Auth blocks password sign-in while email_confirmed_at is NULL.
+  -- Our signup OTP is the email-verification proof, so synchronize the Auth
+  -- user record only after the correct signup OTP is accepted.
+  IF p_otp_type = 'signup' THEN
+    UPDATE auth.users
+    SET email_confirmed_at = COALESCE(email_confirmed_at, NOW()),
+        updated_at = NOW()
+    WHERE lower(email) = v_email;
+  END IF;
+
+  RETURN TRUE;
+END;
+$function$;
+
+REVOKE ALL ON FUNCTION public.verify_otp(TEXT, TEXT, TEXT) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.verify_otp(TEXT, TEXT, TEXT) TO anon, authenticated, service_role;
+
+     OR p_otp_type IS NULL
+     OR p_otp_type NOT IN ('signup', 'login', 'admin_login', 'forgot-password') THEN
     RETURN FALSE;
   END IF;
 
