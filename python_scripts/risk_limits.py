@@ -365,12 +365,21 @@ def load_or_init_weekly_baseline(data_dir: str, current_equity: float,
 
 
 def persist_weekly_baseline(data_dir: str, week_key: str, baseline: float) -> bool:
+    """Atomically persist the weekly baseline; never leave a truncated JSON file."""
     try:
+        value = float(baseline)
+        if not math.isfinite(value) or value <= 0:
+            return False
         os.makedirs(data_dir, exist_ok=True)
-        with open(_weekly_baseline_path(data_dir), 'w', encoding='utf-8') as f:
-            json.dump({'week': week_key, 'baseline': baseline}, f)
+        path = _weekly_baseline_path(data_dir)
+        temp_path = path + '.tmp'
+        with open(temp_path, 'w', encoding='utf-8') as f:
+            json.dump({'week': week_key, 'baseline': value}, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temp_path, path)
         return True
-    except OSError as e:
+    except (OSError, TypeError, ValueError) as e:
         print(f"[BASELINE] ERROR: could not persist weekly equity baseline: {e}")
         return False
 
