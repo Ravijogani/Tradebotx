@@ -37,11 +37,14 @@ def test_missing_account_metadata_fails_closed():
     assert risk_limits.validate_demo_account(SimpleNamespace(trade_mode="unknown"))[0] is False
 
 
-def test_live_account_requires_explicit_operator_override():
+def test_real_account_cannot_be_enabled_by_environment_override():
     os.environ["TRADEBOTX_ALLOW_LIVE_TRADING"] = "1"
-    ok, reason = risk_limits.validate_demo_account(SimpleNamespace(trade_mode=2))
-    assert ok
-    assert "explicitly enabled" in reason
+    try:
+        ok, reason = risk_limits.validate_demo_account(SimpleNamespace(trade_mode=2))
+        assert ok is False
+        assert "real" in reason.lower()
+    finally:
+        os.environ.pop("TRADEBOTX_ALLOW_LIVE_TRADING", None)
 
 
 def test_all_mt5_engines_apply_demo_gate_during_initialization():
