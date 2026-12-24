@@ -2,6 +2,7 @@
 import pathlib
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
+LOGIN = (REPO / "src/pages/auth/Login.tsx").read_text(encoding="utf-8")
 SEND = (REPO / "supabase/functions/send-otp/index.ts").read_text(encoding="utf-8")
 VERIFY = (REPO / "supabase/functions/verify-otp/index.ts").read_text(encoding="utf-8")
 MIGRATION = (REPO / "supabase/migrations/20261225110001_lock_down_otp_verification.sql").read_text(encoding="utf-8")
@@ -65,6 +66,14 @@ def test_admin_otp_generation_is_restricted_to_admin_users():
     assert "IF p_otp_type = 'admin_login' THEN" in MIGRATION
     assert "public.has_role(v_target_user_id, 'admin')" in MIGRATION
 
+
+
+def test_login_clears_temporary_session_before_sending_otp():
+    signout = LOGIN.index("supabase.auth.signOut({ scope: 'local' })")
+    session_check = LOGIN.index("supabase.auth.getSession()", signout)
+    send_otp = LOGIN.index("supabase.functions.invoke('send-otp'", signout)
+    assert signout < session_check < send_otp
+    assert "if (sessionCheckError || sessionCheck.session)" in LOGIN
 
 def main():
     tests = [value for name, value in globals().items()
