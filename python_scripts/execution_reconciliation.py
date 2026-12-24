@@ -330,9 +330,27 @@ def reconcile_pending_order_activation(
         and getattr(deal, "entry", None) == opening_entry
     ]
     if not matching:
+        # Distinguish a broker-confirmed no-fill expiry/cancellation from
+        # delayed or unavailable history. Only terminal no-fill order states
+        # are safe to retire without latching the account.
+        try:
+            order_history = mt5_module.history_orders_get(ticket=order_id)
+        except Exception:
+            order_history = None
+        if order_history and len(order_history) == 1:
+            terminal_no_fill = {
+                getattr(mt5_module, "ORDER_STATE_CANCELED", 2),
+                getattr(mt5_module, "ORDER_STATE_EXPIRED", 3),
+                getattr(mt5_module, "ORDER_STATE_REJECTED", 5),
+            }
+            if getattr(order_history[0], "state", None) in terminal_no_fill:
+                return ExecutionOutcome(
+                    ExecutionStatus.REJECTED, order_ticket=order_id,
+                    reason="broker history confirms pending order ended without an opening deal",
+                )
         return ExecutionOutcome(
             ExecutionStatus.UNRECONCILED, order_ticket=order_id,
-            reason="pending order disappeared but no opening deal is visible yet",
+            reason="pending order disappeared but no terminal no-fill state or opening deal is visible",
         )
 
     if any(
