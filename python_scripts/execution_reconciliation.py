@@ -9,6 +9,10 @@ from dataclasses import dataclass
 import json
 import os
 import tempfile
+import sqlite3
+import threading
+from contextlib import contextmanager
+from functools import wraps
 from enum import Enum
 import math
 from typing import Any, Optional
@@ -431,3 +435,79 @@ def reconcile_pending_order_activation(
         filled_volume=filled, fill_price=average_price,
         reason="pending order reconciled through opening deal order IDs",
     )
+
+
+_execution_lock_local = threading.local()
+
+@contextmanager
+def account_execution_guard(lock_root, account_login, account_server, timeout_seconds=15.0):
+    """Cross-process per-account MT5 execution mutex backed by local SQLite."""
+    login, server = str(account_login or "").strip(), str(account_server or "").strip()
+    if not login or not server:
+        raise RuntimeError("MT5 account identity unavailable; execution lock refused")
+    identity = hashlib.sha256(f"{login}|{server}".encode("utf-8")).hexdigest()
+    os.makedirs(lock_root, mode=0o700, exist_ok=True)
+    try:
+        os.chmod(lock_root, 0o700)
+    except OSError:
+        pass
+    db_path = os.path.join(lock_root, f"account_{identity}.sqlite3")
+    held = getattr(_execution_lock_local, "held", None)
+    if held is None:
+        held = {}
+        _execution_lock_local.held = held
+    existing = held.get(db_path)
+    if existing:
+        conn, depth = existing
+        held[db_path] = (conn, depth + 1)
+        try:
+            yield
+        finally:
+            current_conn, current_depth = held[db_path]
+            if current_depth <= 1:
+                held.pop(db_path, None)
+            else:
+                held[db_path] = (current_conn, current_depth - 1)
+        return
+    conn = sqlite3.connect(db_path, timeout=max(0.1, float(timeout_seconds)), isolation_level=None)
+    try:
+        conn.execute(f"PRAGMA busy_timeout={int(max(0.1, timeout_seconds) * 1000)}")
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            os.chmod(db_path, 0o600)
+        except OSError:
+            pass
+        held[db_path] = (conn, 1)
+        try:
+            yield
+        except BaseException:
+            conn.rollback()
+            raise
+        else:
+            conn.commit()
+    except sqlite3.OperationalError as exc:
+        if conn.in_transaction:
+            conn.rollback()
+        raise TimeoutError("MT5 account execution lock unavailable; refusing order submission") from exc
+    finally:
+        held.pop(db_path, None)
+        conn.close()
+
+
+def serialized_account_execution(function):
+    """Hold the account mutex across entry validation, send and reconciliation."""
+    @wraps(function)
+    def wrapped(*args, **kwargs):
+        namespace = function.__globals__
+        config_obj = namespace.get("config")
+        base_dir = namespace.get("BASE_DIR")
+        if config_obj is None or not base_dir:
+            raise RuntimeError("Execution lock configuration unavailable; refusing entry")
+        lock_root = os.path.join(str(base_dir), "data", "execution_locks")
+        with account_execution_guard(
+            lock_root,
+            getattr(config_obj, "MT5_LOGIN", None),
+            getattr(config_obj, "MT5_SERVER", None),
+        ):
+            return function(*args, **kwargs)
+    return wrapped
