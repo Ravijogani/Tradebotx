@@ -4552,6 +4552,10 @@ def intraday_trading_session():
         logger.error(f"Failed to get initial account info: {e}")
         state.daily_start_equity = 0.0
 
+    if state.daily_start_equity <= 0:
+        logger.critical("[RISK HALT] Durable daily equity baseline unavailable at startup; refusing to run.")
+        return
+
     # HEARTBEAT FIRST -- `is_running=true` must never exist without a fresh
     # bot_heartbeats row behind it. The loop's heartbeat runs on an interval
     # that starts at loop entry, so claiming "running" before the first beat
@@ -4599,6 +4603,10 @@ def intraday_trading_session():
             elif state.daily_start_equity <= 0 and account_info:
                 state.daily_start_equity = risk_limits.load_or_init_daily_baseline(
                     DATA_DIR, account_info.equity, current_day)
+
+            if not account_info or state.daily_start_equity <= 0:
+                logger.critical("[RISK HALT] Durable daily equity baseline unavailable; stopping intraday engine.")
+                break
 
             # --- WEEKLY BASELINE (restart-safe, rolls on a real ISO week) ---
             # The weekly loss limit the public site advertises had no
