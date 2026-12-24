@@ -106,7 +106,7 @@ serve(async (req) => {
     const subject = subjects[finalOtpType as keyof typeof subjects] || 'Verification Code - TradeBotX';
     const preheader = preheaders[finalOtpType as keyof typeof preheaders] || 'Your verification code';
     const emailBody = getEmailTemplate(
-      otpEmailContent(otpCode, finalOtpType as 'signup' | 'login' | 'forgot-password'),
+      otpEmailContent(otpCode, (finalOtpType === 'admin_login' ? 'login' : finalOtpType) as 'signup' | 'login' | 'forgot-password'),
       preheader
     );
 
