@@ -49,7 +49,7 @@ def test_narrative_stack_is_registered_only_after_confirmed_order():
         "def place_intraday_trade(",
         "\n# =============================================================================\n# POSITION MANAGEMENT",
     )
-    order_success = body.index("if result.retcode == mt5.TRADE_RETCODE_DONE:")
+    order_success = body.index("if result and result.retcode == mt5.TRADE_RETCODE_DONE:")
     stack_register = body.index("state.register_stack_trade(")
     assert stack_register > order_success
 
