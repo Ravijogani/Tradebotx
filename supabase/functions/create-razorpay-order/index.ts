@@ -41,17 +41,18 @@ serve(async (req) => {
     // Fetch actual plan price from database
     const { data: plan, error: planError } = await supabase
       .from('plans')
-      .select('price')
+      .select('price, is_active, plan_type')
       .eq('id', planId)
       .single();
 
-    if (planError || !plan) {
-      throw new Error('Invalid plan ID');
+    if (planError || !plan || !plan.is_active || plan.plan_type === 'free') {
+      throw new Error('Invalid or inactive paid plan');
     }
 
-    // Validate amount matches plan price (amount is in paise, price is in rupees)
-    const expectedAmount = plan.price * 100;
-    if (amount !== expectedAmount) {
+    // Validate the canonical database price (rupees) against the integer
+    // amount supplied to Razorpay (paise). Never trust client pricing.
+    const expectedAmount = Math.round(Number(plan.price) * 100);
+    if (!Number.isSafeInteger(expectedAmount) || expectedAmount <= 0 || amount !== expectedAmount) {
       throw new Error('Payment amount does not match plan price');
     }
 
