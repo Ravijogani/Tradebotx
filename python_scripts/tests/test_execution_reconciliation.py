@@ -217,6 +217,30 @@ def test_corrupt_execution_latch_fails_closed():
         assert latch and latch["status"] == "UNRESOLVED"
 
 
+def test_all_market_entry_engines_use_reconciliation_and_latch():
+    for filename, signature in (
+        ("hybrid_trading_bot_multiuser.py", "def place_ai_trade("),
+        ("hybrid_trading_bot_multiuser.py", "def execute_aox_layer("),
+        ("intraday.py", "def place_intraday_trade("),
+        ("structural_swing_pro.py", "def place_swing_trade("),
+    ):
+        source = (ROOT / filename).read_text(encoding="utf-8")
+        start = source.index(signature)
+        next_def = source.find("\\ndef ", start + len(signature))
+        body = source[start: next_def if next_def >= 0 else len(source)]
+        assert "read_execution_latch(" in body, (filename, signature)
+        assert "classify_market_order_result(" in body, (filename, signature)
+        assert "reconcile_market_order_position(" in body, (filename, signature)
+
+
+def test_swappy_pending_entry_obeys_account_execution_latch():
+    source = (ROOT / "hybrid_trading_bot_multiuser.py").read_text(encoding="utf-8")
+    start = source.index("def place_swappy_pending_order(")
+    next_def = source.find("\\ndef ", start + 10)
+    body = source[start: next_def if next_def >= 0 else len(source)]
+    assert "read_execution_latch(" in body
+
+
 if __name__ == "__main__":
     tests = [value for name, value in globals().copy().items()
              if name.startswith("test_") and callable(value)]
