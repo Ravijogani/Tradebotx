@@ -81,15 +81,13 @@ serve(async (req) => {
       });
 
       const responseText = await stopResponse.text();
-      let stopResult: Record<string, unknown> = {};
+      let stopSucceeded = false;
       try {
-        const parsed: unknown = JSON.parse(responseText);
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          stopResult = parsed as Record<string, unknown>;
-        }
+        const parsed = JSON.parse(responseText) as { success?: boolean };
+        stopSucceeded = parsed?.success === true;
       } catch { /* retain text for diagnostics */ }
 
-      if (stopResponse.ok && stopResult?.success === true) {
+      if (stopResponse.ok && stopSucceeded) {
         remoteStopConfirmed = true;
       } else if (
         stopResponse.status === 400 &&
