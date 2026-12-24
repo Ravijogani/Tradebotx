@@ -223,5 +223,25 @@ def t17():
 check("the target is only ever extended, never pulled closer", t17)
 
 
+# ---------- failed broker stop modifications must remain retryable ----------
+def t18():
+    # A rejected SL modification is not a completed breakeven transition.
+    # The next management cycle must be allowed to retry; only a confirmed
+    # modify_position() may latch the ticket or persist be_moved=True.
+    i = SRC.find('if modify_position(ticket, _be_plan[\'sl\'], tp):')
+    assert i > 0, "structural breakeven modification path not found"
+    j = SRC.find('elif (r_multiple >= config.BREAKEVEN_TRIGGER_RR', i)
+    assert j > i, "breakeven failure branch boundary not found"
+    body = SRC[i:j]
+    failure = body.split('else:', 1)[-1]
+    assert 'state.be_moved.add(ticket)' not in failure, \\
+        "failed broker modification is still latched as breakeven complete"
+    assert "update_metadata(ticket, {'be_moved': True})" not in failure, \\
+        "failed broker modification is still persisted as complete"
+    assert 'will retry on the next cycle' in failure, \\
+        "failure path does not explain that retry is expected"
+check("failed breakeven modification remains retryable", t18)
+
+
 print(f"\n{passed} passed, {failed} failed")
 raise SystemExit(1 if failed else 0)
