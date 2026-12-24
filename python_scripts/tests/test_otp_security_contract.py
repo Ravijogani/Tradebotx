@@ -55,6 +55,17 @@ def test_signup_can_verify_before_an_authenticated_session_exists():
     assert "verify_jwt = false" in section
 
 
+def test_signup_otp_confirms_the_supabase_auth_user():
+    assert "IF p_otp_type = 'signup' THEN" in MIGRATION
+    assert "UPDATE auth.users" in MIGRATION
+    assert "email_confirmed_at = COALESCE(email_confirmed_at, now())" in MIGRATION
+
+
+def test_admin_otp_generation_is_restricted_to_admin_users():
+    assert "IF p_otp_type = 'admin_login' THEN" in MIGRATION
+    assert "public.has_role(v_target_user_id, 'admin')" in MIGRATION
+
+
 def main():
     tests = [value for name, value in globals().items()
              if name.startswith("test_") and callable(value)]
