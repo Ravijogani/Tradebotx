@@ -254,3 +254,91 @@ if __name__ == "__main__":
             print("FAIL:", test.__name__, repr(exc))
     print(f"\n{len(tests) - len(failures)} passed, {len(failures)} failed")
     raise SystemExit(bool(failures))
+
+
+
+class FakePendingMT5:
+    DEAL_ENTRY_IN = 0
+    ORDER_STATE_CANCELED = 2
+    ORDER_STATE_EXPIRED = 3
+    ORDER_STATE_REJECTED = 5
+
+    def __init__(self, deals=None, positions=None, orders=None):
+        self.deals = deals
+        self.positions = positions
+        self.orders = orders
+
+    def history_deals_get(self, date_from, date_to):
+        return self.deals
+
+    def history_orders_get(self, ticket):
+        return self.orders
+
+    def positions_get(self, ticket):
+        return self.positions
+
+
+def test_pending_order_maps_to_position_through_opening_deal_order_id():
+    from execution_reconciliation import reconcile_pending_order_activation
+    deal = SimpleNamespace(order=900, position_id=901, entry=0, symbol="EURUSD",
+                           magic=1234, volume=0.08, price=1.2345)
+    position = SimpleNamespace(ticket=901, symbol="EURUSD", magic=1234, volume=0.08)
+    outcome = reconcile_pending_order_activation(
+        FakePendingMT5(deals=[deal], positions=[position]), 900,
+        "EURUSD", 1234, 0.10,
+    )
+    assert outcome.status == ExecutionStatus.PARTIALLY_FILLED
+    assert outcome.order_ticket == 900
+    assert outcome.position_ticket == 901
+    assert outcome.filled_volume == 0.08
+    assert outcome.fill_price == 1.2345
+
+
+def test_pending_order_confirmed_expiry_is_not_latched_as_uncertain():
+    from execution_reconciliation import reconcile_pending_order_activation
+    order = SimpleNamespace(state=FakePendingMT5.ORDER_STATE_EXPIRED)
+    outcome = reconcile_pending_order_activation(
+        FakePendingMT5(deals=[], orders=[order]), 900,
+        "EURUSD", 1234, 0.10,
+    )
+    assert outcome.status == ExecutionStatus.REJECTED
+
+
+def test_pending_order_missing_history_remains_unreconciled():
+    from execution_reconciliation import reconcile_pending_order_activation
+    outcome = reconcile_pending_order_activation(
+        FakePendingMT5(deals=None, orders=None), 900,
+        "EURUSD", 1234, 0.10,
+    )
+    assert outcome.status == ExecutionStatus.UNRECONCILED
+
+
+def test_pending_order_rejects_wrong_symbol_magic_and_position_mismatch():
+    from execution_reconciliation import reconcile_pending_order_activation
+    good_deal = SimpleNamespace(order=900, position_id=901, entry=0, symbol="EURUSD",
+                                magic=1234, volume=0.10, price=1.2345)
+    for deal in (
+        SimpleNamespace(**{**good_deal.__dict__, "symbol":"GBPUSD"}),
+        SimpleNamespace(**{**good_deal.__dict__, "magic":9999}),
+    ):
+        position = SimpleNamespace(ticket=901, symbol="EURUSD", magic=1234, volume=0.10)
+        outcome = reconcile_pending_order_activation(
+            FakePendingMT5(deals=[deal], positions=[position]), 900,
+            "EURUSD", 1234, 0.10,
+        )
+        assert outcome.status == ExecutionStatus.UNRECONCILED
+
+
+def test_pending_order_requires_exact_live_position_and_sufficient_volume():
+    from execution_reconciliation import reconcile_pending_order_activation
+    deal = SimpleNamespace(order=900, position_id=901, entry=0, symbol="EURUSD",
+                           magic=1234, volume=0.10, price=1.2345)
+    for position in (
+        SimpleNamespace(ticket=902, symbol="EURUSD", magic=1234, volume=0.10),
+        SimpleNamespace(ticket=901, symbol="EURUSD", magic=1234, volume=0.05),
+    ):
+        outcome = reconcile_pending_order_activation(
+            FakePendingMT5(deals=[deal], positions=[position]), 900,
+            "EURUSD", 1234, 0.10,
+        )
+        assert outcome.status == ExecutionStatus.UNRECONCILED
