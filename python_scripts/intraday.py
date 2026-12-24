@@ -3078,14 +3078,11 @@ def _project_lot_and_risk(symbol: str, entry_price: float, stop_loss: float,
     (risk_percent/100 * equity) / equity * 100 is just risk_percent again,
     regardless of this trade's SL distance or resulting lot size -- so
     Check 1 below could never actually fail on a specific trade's real
-    risk. In particular it never caught the case place_intraday_trade
-    already knew about and logged: when the broker's minimum tradable lot
-    prices out to more risk than the intended risk_percent (small
-    accounts, wide stops, or high-tick-value symbols like BTC/XAU), the
-    position must be floored up to min_lot, and the REAL dollar risk that
-    results can exceed every configured cap. This function computes that
-    real, post-floor number so the caller can actually reject it instead
-    of just logging it and proceeding.
+    risk. A requested size below the broker minimum must NOT be rounded
+    up: risk_limits.floor_volume_to_step() returns zero in that case, and
+    validate_trade_risk() rejects the setup. This function keeps that
+    zero-volume outcome explicit so a small account or wide structural stop
+    cannot silently force an oversized minimum-lot position.
     """
     spec = get_symbol_specs(symbol)
     pip_risk = abs(entry_price - stop_loss) / spec['pip_size']
@@ -3446,17 +3443,11 @@ def place_intraday_trade(signal: Dict, account_equity: float):
         pip_risk = projection['pip_risk']
         lot_size = projection['lot_size']
         risk_amount = projection['actual_risk_amount']
-        if projection['lot_raw'] < spec['min_lot']:
-            # validate_trade_risk() already confirmed this min-lot-floored
-            # risk is within every configured cap before we got here --
-            # this is informational, not a decision point.
-            logger.info(
-                f"[LOT] {symbol}: lot_raw={projection['lot_raw']:.5f} < min_lot={spec['min_lot']} "
-                f"-- using min_lot. Real risk: ${risk_amount:.2f} "
-                f"({projection['actual_risk_percent']:.1f}%) vs intended {risk_percent:.1f}%."
-            )
-        else:
-            logger.info(f"[LOT] {symbol}: risk=${risk_amount:.2f} pip_risk={pip_risk:.4f} lot={lot_size}")
+        # validate_trade_risk() rejects zero-volume projections before this
+        # point; never round an unaffordable request up to broker min_lot.
+        logger.info(f"[LOT] {symbol}: risk=${risk_amount:.2f} "
+                    f"({projection['actual_risk_percent']:.3f}%) "
+                    f"pip_risk={pip_risk:.4f} lot={lot_size}")
         
         order_type = mt5.ORDER_TYPE_BUY if direction == "BUY" else mt5.ORDER_TYPE_SELL
         symbol_info = mt5.symbol_info(symbol)
