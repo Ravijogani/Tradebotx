@@ -10,6 +10,8 @@ from execution_reconciliation import (
     ExecutionStatus,
     classify_market_order_result,
     reconcile_market_order_position,
+    read_execution_latch,
+    write_execution_latch,
 )
 
 
@@ -178,6 +180,33 @@ def test_position_lookup_exception_fails_closed():
     mt5 = FakeMT5(deals=[SimpleNamespace(position_id=810)], raise_positions=True)
     reconciled = reconcile_market_order_position(mt5, outcome, "EURUSD", 1234)
     assert reconciled.status == ExecutionStatus.UNRECONCILED
+
+
+def test_execution_latch_persists_and_is_account_scoped():
+    import tempfile
+    with tempfile.TemporaryDirectory() as directory:
+        assert read_execution_latch(directory, 12345, "Demo-Server") is None
+        assert write_execution_latch(
+            directory, 12345, "Demo-Server", "EURUSD",
+            "timeout after submit", 101, 202, 0.03
+        )
+        latch = read_execution_latch(directory, 12345, "Demo-Server")
+        assert latch["status"] == "UNRESOLVED"
+        assert latch["symbol"] == "EURUSD"
+        assert latch["order_ticket"] == 101
+        assert latch["deal_ticket"] == 202
+        assert read_execution_latch(directory, 54321, "Demo-Server") is None
+
+
+def test_corrupt_execution_latch_fails_closed():
+    import tempfile
+    from execution_reconciliation import execution_latch_path
+    with tempfile.TemporaryDirectory() as directory:
+        path = execution_latch_path(directory, 12345, "Demo-Server")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write("{corrupt")
+        latch = read_execution_latch(directory, 12345, "Demo-Server")
+        assert latch and latch["status"] == "UNRESOLVED"
 
 
 if __name__ == "__main__":
