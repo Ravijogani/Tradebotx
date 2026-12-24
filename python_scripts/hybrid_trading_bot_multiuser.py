@@ -8096,13 +8096,23 @@ def calculate_verified_order_volume(symbol: str, direction: str, entry_price: fl
         stop = float(stop_loss)
         budget = float(risk_money)
         equity = float(account_equity)
+        side = str(direction).strip().upper()
+        if side not in ("BUY", "SELL"):
+            result["reason"] = "direction must be BUY or SELL"
+            return result
         if (not all(math.isfinite(v) for v in (entry, stop, budget, equity))
                 or entry <= 0 or stop <= 0 or budget <= 0 or equity <= 0
                 or abs(entry - stop) <= 0):
             result["reason"] = "invalid final prices or risk budget"
             return result
+        # A BUY stop must be below entry; a SELL stop must be above entry.
+        # A wrong-side stop can otherwise be sized as a positive loss by abs()
+        # and submitted as a structurally invalid or immediately-triggered order.
+        if (side == "BUY" and stop >= entry) or (side == "SELL" and stop <= entry):
+            result["reason"] = f"{side} stop-loss is on the wrong side of entry"
+            return result
 
-        order_type = mt5.ORDER_TYPE_BUY if direction == "BUY" else mt5.ORDER_TYPE_SELL
+        order_type = mt5.ORDER_TYPE_BUY if side == "BUY" else mt5.ORDER_TYPE_SELL
         risk_per_lot = 0.0
         try:
             broker_loss = mt5.order_calc_profit(order_type, symbol, 1.0, entry, stop)
@@ -8486,10 +8496,17 @@ def place_ai_trade(local_signal: Dict, account_equity: float, current_daily_pnl:
 
         # ?? FINAL BROKER STOP-LEVEL GUARD (spread-aware, BID/ASK-correct) ????
         # Re-fetch tick just before order submission in case price moved.
-        tick_final   = mt5.symbol_info_tick(symbol)
-        final_entry  = tick_final.ask if direction == 'BUY' else tick_final.bid
+        tick_final = mt5.symbol_info_tick(symbol)
+        if tick_final is None:
+            logger.warning(f"[EXEC VETO] {symbol}: final MT5 tick unavailable; order not submitted")
+            return False
+        final_entry = tick_final.ask if direction == 'BUY' else tick_final.bid
         spread_final = tick_final.ask - tick_final.bid
-        broker_min   = get_broker_min_sl_distance(symbol, final_entry)
+        if (not math.isfinite(float(final_entry)) or not math.isfinite(float(spread_final))
+                or final_entry <= 0 or spread_final < 0):
+            logger.warning(f"[EXEC VETO] {symbol}: invalid final MT5 quote; order not submitted")
+            return False
+        broker_min = get_broker_min_sl_distance(symbol, final_entry)
 
         # Effective minimum distance = max(broker_min x 2, spread x MIN_SL_SPREAD_MULT)
         effective_min_dist = max(broker_min * 2.0, spread_final * config.MIN_SL_SPREAD_MULT)
