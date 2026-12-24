@@ -113,6 +113,7 @@ serve(async (req) => {
       botConfig = {
         user_id: user.id,
         strategy_id: strategyId,
+        mt5_account_id: selectedAccount.id,
         strategy_name: strategyName,
         script_path: scriptPath,
         mt5_account: selectedAccount.mt5_account,
@@ -255,8 +256,26 @@ serve(async (req) => {
       }
     }
 
-    // Fallback: Database-based queue (if no direct HTTP connection or HTTP failed)
-    // Store command in database for bot manager to poll
+    // A start command contains a decrypted password only in the direct,
+    // authenticated worker request. The legacy DB queue intentionally excludes
+    // credentials, so accepting a queued start would falsely report success
+    // while launching without the selected vault account. Stop remains safe
+    // to queue because it requires no credentials.
+    if (action === 'start') {
+      return new Response(
+        JSON.stringify({
+          success: false,
+          error: 'Secure bot-manager HTTP connection is not configured. Start was not queued because MT5 credentials cannot be delivered safely through the legacy queue.',
+          method: 'http_not_configured'
+        }),
+        {
+          status: 503,
+          headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+        }
+      );
+    }
+
+    // Fallback queue is retained for credential-independent stop commands.
     console.log(`Queueing bot ${action} command in database for user ${user.id}`);
     
     const safeQueueConfig = {
