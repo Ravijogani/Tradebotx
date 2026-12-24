@@ -162,7 +162,21 @@ serve(async (req) => {
 
     if (triggerError) {
       console.error('Failed to trigger bot:', triggerError);
-      
+
+      // The start row was created before contacting the worker. Roll it back
+      // when the worker rejects/fails so the UI cannot show a permanent
+      // "starting" bot that never had a process.
+      await serviceClient
+        .from('user_strategies')
+        .update({
+          is_running: false,
+          status: 'stopped',
+          bot_pid: null,
+          stopped_at: new Date().toISOString(),
+        })
+        .eq('id', userStrategy.id)
+        .eq('user_id', user.id);
+
       // Try to get the actual error message from trigger-bot response
       let errorMessage = 'Failed to start bot on remote server';
       try {
@@ -182,6 +196,16 @@ serve(async (req) => {
     // Also check if trigger returned success: false
     if (triggerResult && triggerResult.success === false) {
       console.error('Trigger bot returned failure:', triggerResult);
+      await serviceClient
+        .from('user_strategies')
+        .update({
+          is_running: false,
+          status: 'stopped',
+          bot_pid: null,
+          stopped_at: new Date().toISOString(),
+        })
+        .eq('id', userStrategy.id)
+        .eq('user_id', user.id);
       throw new Error(triggerResult.error || 'Bot manager rejected the start request');
     }
 
