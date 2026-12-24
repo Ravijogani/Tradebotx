@@ -37,7 +37,7 @@ export const LivePerformance = () => {
             Evidence Before Performance Claims
           </h2>
           <p className="text-lg text-muted-foreground max-w-3xl mx-auto">
-            TradeBotX is being prepared for controlled live-market testing on MT5 demo accounts. We will not publish a profitability claim until actual execution data has been collected and independently reviewed for quality.
+            TradeBotX is being prepared for controlled live-market testing on MT5 demo accounts. We will not publish a profitability claim until actual execution data has been collected and reviewed for data quality.
           </p>
         </div>
 
