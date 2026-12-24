@@ -3,6 +3,14 @@
 ALTER TABLE public.user_otps
   ADD COLUMN IF NOT EXISTS attempts INTEGER NOT NULL DEFAULT 0;
 
+-- OTP rows must never be client-writable: otherwise an attacker could insert
+-- a known code for another person's email and satisfy verify_otp themselves.
+DROP POLICY IF EXISTS "Anyone can insert OTPs" ON public.user_otps;
+DROP POLICY IF EXISTS "Users can view own OTPs" ON public.user_otps;
+DROP POLICY IF EXISTS "Users can update own OTPs" ON public.user_otps;
+REVOKE ALL ON public.user_otps FROM PUBLIC, anon, authenticated;
+GRANT ALL ON public.user_otps TO service_role;
+
 ALTER TABLE public.user_otps
   DROP CONSTRAINT IF EXISTS user_otps_otp_type_check;
 
