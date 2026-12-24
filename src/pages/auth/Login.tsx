@@ -16,6 +16,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 const Login = () => {
   const [loading, setLoading] = useState(false);
   const [showOTPVerification, setShowOTPVerification] = useState(false);
+  const [otpType, setOtpType] = useState<"login" | "signup">("login");
   const [showForgotPassword, setShowForgotPassword] = useState(false);
   const [userEmail, setUserEmail] = useState("");
   const [rememberMe, setRememberMe] = useState(false);
@@ -50,7 +51,27 @@ const Login = () => {
         password: formData.password,
       });
 
-      if (error) throw error;
+      if (error) {
+        const authError = error as { code?: string };
+        if (authError.code === "email_not_confirmed") {
+          // A signup can exist without confirmed email if the original OTP
+          // delivery failed. Let the owner resend the signup-verification
+          // code from Login rather than trapping the account in a dead end.
+          const { error: resendError } = await supabase.functions.invoke("send-otp", {
+            body: { email: formData.email, otpType: "signup" },
+          });
+          if (resendError) throw new Error("Email is not verified and a new verification code could not be sent. Please try again shortly.");
+          setUserEmail(formData.email);
+          setOtpType("signup");
+          setShowOTPVerification(true);
+          toast({
+            title: "Verify your email",
+            description: "We sent a new signup verification code to your email.",
+          });
+          return;
+        }
+        throw error;
+      }
 
       if (data.user) {
         // Password verification must never leave an authenticated session
@@ -81,6 +102,7 @@ const Login = () => {
         }
 
         setUserEmail(formData.email);
+        setOtpType("login");
         setShowOTPVerification(true);
 
         toast({
@@ -172,7 +194,7 @@ const Login = () => {
           }
         }}
         email={userEmail}
-        otpType="login"
+        otpType={otpType}
         onVerified={handleOTPVerified}
       />
     );
