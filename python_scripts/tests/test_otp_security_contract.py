@@ -21,6 +21,7 @@ def test_otp_storage_is_not_client_writable():
 
 
 def test_verification_attempts_are_limited_and_single_use():
+    assert "p_otp_code IS NULL" in OTP_MIGRATION
     assert "attempts < 5" in OTP_MIGRATION
     assert "SET attempts = attempts + 1" in OTP_MIGRATION
     assert "SET verified = true" in OTP_MIGRATION
