@@ -88,7 +88,7 @@ export const PricingSection = () => {
           {plans.map((plan) => (
             <Card
               key={plan.name}
-              className={`relative p-8 ${
+              className={`relative p-8 ₹{
                 plan.popular
                   ? "border-accent shadow-glow scale-105"
                   : "border-border"
@@ -109,13 +109,13 @@ export const PricingSection = () => {
                 </div>
 
                 <div className="flex items-baseline gap-1">
-                  <span className="text-5xl font-bold">${plan.price}</span>
+                  <span className="text-5xl font-bold">₹{plan.price}</span>
                   <span className="text-muted-foreground">/{plan.period}</span>
                 </div>
 
-                <Link to={`/pricing?plan=${plan.name.toLowerCase().replace(' ', '-')}`}>
+                <Link to={`/pricing?plan=₹{plan.name.toLowerCase().replace(' ', '-')}`}>
                   <Button
-                    className={`w-full ${
+                    className={`w-full ₹{
                       plan.popular
                         ? "bg-gradient-hero shadow-glow hover:shadow-premium"
                         : ""
@@ -146,7 +146,7 @@ export const PricingSection = () => {
             {plans.map((plan) => (
               <Card
                 key={plan.name}
-                className={`relative p-6 ${
+                className={`relative p-6 ₹{
                   plan.popular
                     ? "border-accent shadow-glow"
                     : "border-border"
@@ -167,13 +167,13 @@ export const PricingSection = () => {
                   </div>
 
                   <div className="flex items-baseline gap-1">
-                    <span className="text-4xl font-bold">${plan.price}</span>
+                    <span className="text-4xl font-bold">₹{plan.price}</span>
                     <span className="text-muted-foreground text-sm">/{plan.period}</span>
                   </div>
 
-                  <Link to={`/pricing?plan=${plan.name.toLowerCase().replace(' ', '-')}`}>
+                  <Link to={`/pricing?plan=₹{plan.name.toLowerCase().replace(' ', '-')}`}>
                     <Button
-                      className={`w-full ${
+                      className={`w-full ₹{
                         plan.popular
                           ? "bg-gradient-hero shadow-glow"
                           : ""
