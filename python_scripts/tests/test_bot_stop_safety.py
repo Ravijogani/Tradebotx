@@ -8,7 +8,7 @@ TRIGGER_SOURCE = (ROOT.parent / "supabase/functions/trigger-bot/index.ts").read_
 
 def test_stop_requires_remote_confirmation_before_database_state_change():
     remote_call = STOP_SOURCE.index("fetch(`${botManagerUrl}/bot/stop`,")
-    database_stop = STOP_SOURCE.index(".update({\n          is_running: false")
+    database_stop = STOP_SOURCE.index("status: 'stopped'")
     assert remote_call < database_stop
     assert "Dashboard status was not changed" in STOP_SOURCE
     assert "status: 'stopped'" in STOP_SOURCE
