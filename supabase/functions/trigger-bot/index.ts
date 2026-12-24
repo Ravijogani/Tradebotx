@@ -72,6 +72,15 @@ serve(async (req) => {
         throw new Error('MT5 configuration is incomplete');
       }
 
+      // Free-plan partner-broker access is enforced here, not just by the
+      // onboarding UI. Direct Edge Function calls cannot bypass this rule.
+      if (
+        strategyAccess.planType === 'free' &&
+        !['XM', 'Vantage', 'PepperStone'].includes(setup.broker_name || '')
+      ) {
+        throw new Error('The Free plan requires an approved partner broker (XM, Vantage or PepperStone). Upgrade your plan to connect another broker.');
+      }
+
       // No plaintext fallback: credentials must decrypt successfully.
       let decryptedPassword: string;
       try {
