@@ -41,62 +41,98 @@ serve(async (req) => {
     const supabaseServiceKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!;
     const supabase = createClient(supabaseUrl, supabaseServiceKey);
 
-    // Fetch the plan to record the correct charged amount and to reject unknown plans
+    // Verify the active plan and its canonical amount from the database.
     const { data: plan, error: planError } = await supabase
       .from('plans')
-      .select('price')
+      .select('price, is_active')
       .eq('id', planId)
       .single();
 
-    if (planError || !plan) {
-      throw new Error('Invalid plan ID');
+    if (planError || !plan || !plan.is_active) {
+      throw new Error('Invalid or inactive plan ID');
     }
 
-    // Idempotency guard: claim this razorpay_payment_id exactly once via a unique
-    // index on payment_history.razorpay_payment_id. If the insert conflicts, this
-    // payment was already processed — return success without re-extending the
-    // subscription, instead of trusting the client to only call this once.
-    const { error: insertError } = await supabase
-      .from('payment_history')
-      .insert({
-        user_id: userId,
-        plan_id: planId,
-        amount: plan.price,
-        currency: 'INR',
-        status: 'completed',
-        razorpay_order_id,
-        razorpay_payment_id,
-        description: 'Subscription payment',
-      });
-
-    if (insertError) {
-      // 23505 = unique_violation — this payment was already recorded/processed.
-      if (insertError.code === '23505') {
-        console.log('Payment already processed, ignoring replay:', razorpay_payment_id);
-        return new Response(JSON.stringify({ success: true, message: 'Payment already verified' }), {
-          status: 200,
-          headers: { ...corsHeaders, 'Content-Type': 'application/json' },
-        });
-      }
-      throw insertError;
+    const expectedAmount = Math.round(Number(plan.price) * 100);
+    if (!Number.isSafeInteger(expectedAmount) || expectedAmount <= 0) {
+      throw new Error('Plan amount is invalid');
     }
 
-    // Update user subscription to active
-    const { error: updateError } = await supabase
-      .from('user_subscriptions')
-      .update({
-        status: 'active',
-        trial_ends_at: null,
-        subscription_ends_at: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString(), // 30 days
-      })
-      .eq('user_id', userId)
-      .eq('plan_id', planId);
+    // A valid checkout signature proves the callback fields were not changed,
+    // but it does not independently prove the order was paid or that its
+    // amount/notes belong to this user and plan. Verify both resources against
+    // Razorpay's API before granting subscription access.
+    const razorpayKeyId = Deno.env.get('RAZORPAY_KEY_ID');
+    if (!razorpayKeyId) {
+      throw new Error('Razorpay key ID is missing');
+    }
+    const razorpayAuth = btoa(`${razorpayKeyId}:${razorpayKeySecret}`);
+    const razorpayHeaders = { 'Authorization': `Basic ${razorpayAuth}` };
 
-    if (updateError) throw updateError;
+    const [orderResponse, paymentResponse] = await Promise.all([
+      fetch(`https://api.razorpay.com/v1/orders/${encodeURIComponent(razorpay_order_id)}`, {
+        method: 'GET',
+        headers: razorpayHeaders,
+      }),
+      fetch(`https://api.razorpay.com/v1/payments/${encodeURIComponent(razorpay_payment_id)}`, {
+        method: 'GET',
+        headers: razorpayHeaders,
+      }),
+    ]);
 
-    console.log('Payment verified and subscription activated for user:', userId);
+    if (!orderResponse.ok || !paymentResponse.ok) {
+      throw new Error('Unable to verify the payment directly with Razorpay');
+    }
 
-    return new Response(JSON.stringify({ success: true }), {
+    const [order, payment] = await Promise.all([
+      orderResponse.json(),
+      paymentResponse.json(),
+    ]);
+
+    if (
+      order.id !== razorpay_order_id ||
+      order.amount !== expectedAmount ||
+      order.amount_paid !== expectedAmount ||
+      order.currency !== 'INR' ||
+      order.status !== 'paid' ||
+      order.notes?.user_id !== userId ||
+      order.notes?.plan_id !== planId
+    ) {
+      throw new Error('Razorpay order does not match the selected user, plan or amount');
+    }
+
+    if (
+      payment.id !== razorpay_payment_id ||
+      payment.order_id !== razorpay_order_id ||
+      payment.amount !== expectedAmount ||
+      payment.currency !== 'INR' ||
+      payment.status !== 'captured' ||
+      payment.captured !== true
+    ) {
+      throw new Error('Razorpay payment is not captured for the expected order and amount');
+    }
+
+    // The RPC records the payment and changes the user's plan in one database
+    // transaction. A duplicate callback for the same verified payment is
+    // idempotent and cannot extend the subscription a second time.
+    const { data: applied, error: applyError } = await supabase.rpc(
+      'apply_verified_razorpay_payment',
+      {
+        p_user_id: userId,
+        p_plan_id: planId,
+        p_amount: Number(plan.price),
+        p_razorpay_order_id: razorpay_order_id,
+        p_razorpay_payment_id: razorpay_payment_id,
+      },
+    );
+
+    if (applyError) {
+      console.error('Atomic subscription activation failed:', applyError);
+      throw new Error('Payment is verified but subscription activation failed. Please contact support with your payment ID.');
+    }
+
+    console.log('Payment verified and subscription activation processed for user:', userId);
+
+    return new Response(JSON.stringify({ success: true, already_processed: applied === false }), {
       status: 200,
       headers: { ...corsHeaders, 'Content-Type': 'application/json' },
     });
