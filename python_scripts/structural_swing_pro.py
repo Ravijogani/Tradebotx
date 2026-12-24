@@ -1478,8 +1478,15 @@ def swing_trading_session() -> None:
             if account_info:
                 _wk = risk_limits.iso_week_key()
                 if getattr(state, 'weekly_key', None) != _wk:
-                    state.weekly_start_equity, state.weekly_key = risk_limits.load_or_init_weekly_baseline(
-                        DATA_DIR, account_info.equity, _wk)
+                    try:
+                        state.weekly_start_equity, state.weekly_key = risk_limits.load_or_init_weekly_baseline(
+                            DATA_DIR, account_info.equity, _wk)
+                    except risk_limits.BaselineIntegrityError as baseline_error:
+                        logger.critical(f"[RISK HALT] Weekly baseline cannot be trusted: {baseline_error}")
+                        send_telegram_message(
+                            f"RISK HALT: weekly baseline is corrupt or unavailable. "
+                            f"Trading stopped pending operator review: {baseline_error}")
+                        break
                     logger.info(f"[BASELINE] Weekly start equity ${state.weekly_start_equity:,.2f} for {_wk}")
 
             if check_emergency_conditions(account_info):
