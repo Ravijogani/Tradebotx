@@ -9124,6 +9124,16 @@ def execute_aox_layer(symbol: str, direction: str, entry_price: float,
             "comment": f"AOX_{layer_name}_{risk_fraction:.0%}",
             "type_filling": fill,
         }
+        # Preflight each AOX layer independently: every layer is a
+        # separate broker order and must pass its own margin/stops/volume check.
+        check = mt5.order_check(request)
+        if check is None or getattr(check, "retcode", None) != 0:
+            logger.warning(
+                f"[AOX {layer_name}] {symbol}: order check rejected "
+                f"({getattr(check, 'retcode', 'NO_RESULT')} "
+                f"{getattr(check, 'comment', '')})")
+            return 0
+
         result = mt5.order_send(request)
         if result and result.retcode == mt5.TRADE_RETCODE_DONE:
             logger.info(
@@ -11649,6 +11659,15 @@ def place_swappy_pending_order(symbol: str, sw: dict, direction: str,
             "expiration":    int(expiry_dt.timestamp()),
             "type_filling":  fill,
         }
+        # Validate the pending stop request before it reaches the broker.
+        check = mt5.order_check(request)
+        if check is None or getattr(check, "retcode", None) != 0:
+            logger.warning(
+                f"[SWAPPY 3C] {symbol}: pending order check rejected "
+                f"({getattr(check, 'retcode', 'NO_RESULT')} "
+                f"{getattr(check, 'comment', '')})")
+            return False
+
         result = mt5.order_send(request)
         # This is the only TRADE_ACTION_PENDING (stop order) request in the
         # file. MT5 returns TRADE_RETCODE_PLACED (10008) for a successfully
