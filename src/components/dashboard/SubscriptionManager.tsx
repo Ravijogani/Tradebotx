@@ -62,7 +62,7 @@ export const SubscriptionManager = () => {
   };
 
   const handleUpgrade = (planId: string) => {
-    navigate(`/pricing?plan=${planId}`);
+    navigate(`/pricing?plan=₹{planId}`);
   };
 
   const getPlanIcon = (planType: string) => {
@@ -131,7 +131,7 @@ export const SubscriptionManager = () => {
             <div>
               <p className="text-sm text-muted-foreground">Price</p>
               <p className="text-lg font-bold">
-                ${currentPlan?.plans?.price || 0}
+                ₹{currentPlan?.plans?.price || 0}
                 <span className="text-sm font-normal text-muted-foreground">/month</span>
               </p>
             </div>
@@ -158,7 +158,7 @@ export const SubscriptionManager = () => {
           {allPlans.map((plan) => (
             <Card
               key={plan.id}
-              className={`relative ${
+              className={`relative ₹{
                 isCurrentPlan(plan.id)
                   ? "border-primary shadow-glow"
                   : "hover:border-primary/50 transition-all"
@@ -176,7 +176,7 @@ export const SubscriptionManager = () => {
                 </div>
                 <CardDescription>
                   <span className="text-3xl font-bold text-foreground">
-                    ${plan.price}
+                    ₹{plan.price}
                   </span>
                   <span className="text-muted-foreground">/month</span>
                 </CardDescription>
