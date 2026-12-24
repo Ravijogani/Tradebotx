@@ -240,5 +240,21 @@ def t18():
 check("failed breakeven modification remains retryable", t18)
 
 
+# ---------- partial close fills must not be retried as full requests ----------
+def t19():
+    i = SRC.find('def close_partial_position(')
+    assert i > 0, "hybrid partial-close function not found"
+    j = SRC.find('\ndef ', i + 5)
+    body = SRC[i:j]
+    assert 'TRADE_RETCODE_DONE_PARTIAL' in body, "hybrid ignores partial-close fills"
+    assert 'result.retcode in (mt5.TRADE_RETCODE_DONE, _done_partial)' in body, \
+        "hybrid does not classify partial fill as an executed close"
+    intraday = open(_pl.Path(__file__).resolve().parent.parent / 'intraday.py', encoding='utf-8').read()
+    assert 'res_p.retcode in (mt5.TRADE_RETCODE_DONE, _done_partial)' in intraday, \
+        "intraday ignores partial-close fills"
+    assert "_filled_partial" in intraday, "intraday does not log the actual partial volume"
+check("hybrid and intraday partial closes are not blindly retried", t19)
+
+
 print(f"\n{passed} passed, {failed} failed")
 raise SystemExit(1 if failed else 0)
