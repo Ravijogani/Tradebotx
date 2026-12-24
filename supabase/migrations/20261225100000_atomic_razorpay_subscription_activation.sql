@@ -1,6 +1,14 @@
 -- Atomically record a verified Razorpay payment and activate the purchased
 -- subscription. This prevents a successful payment-history insert from
 -- permanently blocking a retry when subscription activation fails.
+
+-- Idempotency depends on a database-enforced unique payment identifier.
+-- Historical duplicates must be reconciled before this migration can apply;
+-- do not silently delete or choose one of them.
+CREATE UNIQUE INDEX IF NOT EXISTS payment_history_razorpay_payment_id_uidx
+  ON public.payment_history (razorpay_payment_id)
+  WHERE razorpay_payment_id IS NOT NULL AND razorpay_payment_id <> '';
+
 CREATE OR REPLACE FUNCTION public.apply_verified_razorpay_payment(
   p_user_id UUID,
   p_plan_id UUID,
