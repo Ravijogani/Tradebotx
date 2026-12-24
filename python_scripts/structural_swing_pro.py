@@ -104,7 +104,7 @@ from supabase import create_client, Client
 import market_intelligence as mi
 import bot_control
 import risk_limits
-from execution_reconciliation import (ExecutionStatus, classify_market_order_result, reconcile_market_order_position, read_execution_latch, write_execution_latch)
+from execution_reconciliation import (ExecutionStatus, classify_market_order_result, reconcile_market_order_position, read_execution_latch, write_execution_latch, serialized_account_execution)
 import decision_journal as dj
 import structure_tools as st
 
@@ -979,6 +979,7 @@ def scan_for_signal(symbol: str) -> Optional[Dict]:
     return signal
 
 
+@serialized_account_execution
 def place_swing_trade(signal: Dict, account_equity: float) -> bool:
     try:
         _execution_latch = read_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER)
