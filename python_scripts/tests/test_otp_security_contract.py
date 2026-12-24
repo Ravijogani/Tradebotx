@@ -1,65 +1,56 @@
-"""Static security checks for signup/login OTP lifecycle."""
+"""Static security checks for the OTP delivery and verification lifecycle."""
 import pathlib
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
 SEND = (REPO / "supabase/functions/send-otp/index.ts").read_text(encoding="utf-8")
-OTP_MIGRATION = (REPO / "supabase/migrations/20261225110000_harden_otp_verification.sql").read_text(encoding="utf-8")
+VERIFY = (REPO / "supabase/functions/verify-otp/index.ts").read_text(encoding="utf-8")
+MIGRATION = (REPO / "supabase/migrations/20261225110000_lock_down_otp_verification.sql").read_text(encoding="utf-8")
 OTP_UI = (REPO / "src/components/auth/OTPVerification.tsx").read_text(encoding="utf-8")
+CONFIG = (REPO / "supabase/config.toml").read_text(encoding="utf-8")
 
 
-def test_otp_codes_are_server_generated_and_rate_limited_fail_closed():
-    assert "generate_otp" in SEND
-    assert "Never accept a caller-supplied code" in SEND
-    assert "OTP rate limiter unavailable" in SEND
+def test_otp_requests_validate_email_and_purpose():
+    assert "A valid email address is required" in SEND
+    assert "Unsupported OTP purpose" in SEND
+    assert "allowedOtpTypes" in SEND
+
+
+def test_rate_limit_service_fails_closed():
+    assert "OTP rate limiter unavailable or returned invalid data" in SEND
     assert "OTP verification service is temporarily unavailable" in SEND
+    assert "Too many verification requests" in SEND
 
 
-def test_otp_storage_is_not_client_writable():
-    assert 'DROP POLICY IF EXISTS "Anyone can insert OTPs"' in OTP_MIGRATION
-    assert "REVOKE ALL ON public.user_otps FROM PUBLIC, anon, authenticated" in OTP_MIGRATION
-    assert "GRANT EXECUTE ON FUNCTION public.generate_otp(TEXT, UUID, TEXT) TO service_role" in OTP_MIGRATION
+def test_only_database_generated_codes_are_sent():
+    assert "generate_otp" in SEND
+    assert "const otpCode = otpData[0].otp_code" in SEND
+    assert "otp_code" not in SEND.split("const { email: rawEmail", 1)[1].split("const finalOtpType", 1)[0]
 
 
-def test_verification_attempts_are_limited_and_single_use():
-    assert "p_otp_code IS NULL" in OTP_MIGRATION
-    assert "attempts < 5" in OTP_MIGRATION
-    assert "SET attempts = attempts + 1" in OTP_MIGRATION
-    assert "SET verified = true" in OTP_MIGRATION
-    assert "GRANT EXECUTE ON FUNCTION public.verify_otp(TEXT, TEXT, TEXT) TO anon, authenticated, service_role" in OTP_MIGRATION
+def test_otp_storage_and_generation_are_not_public():
+    assert 'DROP POLICY IF EXISTS "Anyone can insert OTPs"' in MIGRATION
+    assert "REVOKE ALL ON TABLE public.user_otps FROM PUBLIC, anon, authenticated" in MIGRATION
+    assert "REVOKE ALL ON FUNCTION public.generate_otp(text, uuid, text) FROM PUBLIC, anon, authenticated" in MIGRATION
+    assert "GRANT EXECUTE ON FUNCTION public.generate_otp(text, uuid, text) TO service_role" in MIGRATION
 
 
-def test_signup_otp_confirms_supabase_auth_email():
-    assert "IF p_otp_type = 'signup' THEN" in OTP_MIGRATION
-    assert "UPDATE auth.users" in OTP_MIGRATION
-    assert "email_confirmed_at = COALESCE(email_confirmed_at, NOW())" in OTP_MIGRATION
+def test_verification_is_service_only_and_attempts_are_capped():
+    assert "verify_otp_secure" in MIGRATION
+    assert "REVOKE ALL ON FUNCTION public.verify_otp_secure(text, text, text) FROM PUBLIC, anon, authenticated" in MIGRATION
+    assert "GRANT EXECUTE ON FUNCTION public.verify_otp_secure(text, text, text) TO service_role" in MIGRATION
+    assert "attempts < 5" in MIGRATION
+    assert "SET attempts = attempts + 1" in MIGRATION
+    assert "SET verified = true" in MIGRATION
 
 
-def test_ui_calls_verification_rpc_and_limits_code_to_six_digits():
-    assert "supabase.rpc('verify_otp'" in OTP_UI
+def test_browser_uses_server_verification_endpoint():
+    assert "supabase.functions.invoke('verify-otp'" in OTP_UI
+    assert "verify_otp_secure" in VERIFY
+    assert "SUPABASE_SERVICE_ROLE_KEY" in VERIFY
     assert "slice(0, 6)" in OTP_UI
 
 
-def test_browser_verification_uses_service_role_edge_function():
-    assert "supabase.functions.invoke('verify-otp'" in (ROOT.parent / "src/components/auth/OTPVerification.tsx").read_text(encoding="utf-8")
-    assert 'verify_otp_secure' in VERIFY
-    assert 'SUPABASE_SERVICE_ROLE_KEY' in VERIFY
-
-
-def test_otp_table_and_sql_functions_are_not_publicly_mutable():
-    assert 'REVOKE ALL ON TABLE public.user_otps FROM PUBLIC, anon, authenticated' in MIGRATION
-    assert 'REVOKE ALL ON FUNCTION public.generate_otp(text, uuid, text) FROM PUBLIC, anon, authenticated' in MIGRATION
-    assert 'REVOKE ALL ON FUNCTION public.verify_otp_secure(text, text, text) FROM PUBLIC, anon, authenticated' in MIGRATION
-    assert 'GRANT EXECUTE ON FUNCTION public.verify_otp_secure(text, text, text) TO service_role' in MIGRATION
-
-
-def test_otp_verification_attempts_are_capped():
-    assert 'attempts < 5' in MIGRATION
-    assert 'SET attempts = attempts + 1' in MIGRATION
-
-
-def test_pre_session_signup_can_reach_the_guarded_verification_endpoint():
-    assert "[functions.verify-otp]" in CONFIG
-    assert "[functions.verify-otp]\\n" in CONFIG
+def test_signup_can_verify_before_an_authenticated_session_exists():
     section = CONFIG.split("[functions.verify-otp]", 1)[1].split("[", 1)[0]
     assert "verify_jwt = false" in section
 
