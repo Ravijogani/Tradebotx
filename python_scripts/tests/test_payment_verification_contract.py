@@ -21,6 +21,8 @@ def test_razorpay_order_notes_bind_payment_to_user_and_plan():
     assert "notes: {" in CREATE
     assert "plan_id: planId" in CREATE
     assert "user_id: userId" in CREATE
+    assert "plan.is_active" in CREATE
+    assert "plan.plan_type === 'free'" in CREATE
 
 
 def test_payment_amount_and_currency_are_checked_server_side():
@@ -33,6 +35,7 @@ def test_payment_amount_and_currency_are_checked_server_side():
 def test_payment_record_and_plan_activation_are_atomic_and_idempotent():
     assert "apply_verified_razorpay_payment" in VERIFY
     assert "ON CONFLICT DO NOTHING" in MIGRATION
+    assert "CREATE UNIQUE INDEX IF NOT EXISTS payment_history_razorpay_payment_id_uidx" in MIGRATION
     assert "UPDATE public.user_subscriptions" in MIGRATION
     assert "SET plan_id = p_plan_id" in MIGRATION
     assert "RETURN FALSE" in MIGRATION
