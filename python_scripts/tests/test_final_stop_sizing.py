@@ -1,5 +1,6 @@
 """Final-stop sizing regression tests for the hybrid MT5 execution path."""
 import sys
+from types import SimpleNamespace
 from pathlib import Path
 
 SCRIPTS_DIR = Path(__file__).resolve().parent.parent
@@ -13,6 +14,7 @@ bot = import_bot_module()
 def main():
     old_calc = bot.mt5.order_calc_profit
     old_validate = bot.validate_lot_size
+    old_tick = bot.mt5.symbol_info_tick
     try:
         # Deterministic contract model: 1.0 price unit costs $1,000 per lot.
         bot.mt5.order_calc_profit = (
@@ -61,6 +63,16 @@ def main():
         assert not wrong_sell_stop["accepted"] and "wrong side" in wrong_sell_stop["reason"], wrong_sell_stop
         assert not invalid_side["accepted"] and "direction" in invalid_side["reason"], invalid_side
 
+        # The legacy spread helper is not used by the primary entry path,
+        # but it must not become fail-open if a future caller reuses it.
+        bot.mt5.symbol_info_tick = lambda symbol: SimpleNamespace(bid=1.1000, ask=1.1002)
+        assert bot.is_spread_safe("EURUSD", 0.002) is True
+        assert bot.is_spread_safe("EURUSD", 0.0) is False
+        bot.mt5.symbol_info_tick = lambda symbol: None
+        assert bot.is_spread_safe("EURUSD", 0.002) is False
+        bot.mt5.symbol_info_tick = lambda symbol: SimpleNamespace(bid=1.1002, ask=1.1000)
+        assert bot.is_spread_safe("EURUSD", 0.002) is False
+
         # If neither broker P&L nor broker tick values are available, fail closed.
         bot.mt5.order_calc_profit = lambda *args: None
         bot.mt5.symbol_info = lambda symbol: None
@@ -73,12 +85,14 @@ def main():
         print("PASS: widened final stop recalculates volume")
         print("PASS: actual risk remains within the original cash budget")
         print("PASS: unaffordable broker minimum is rejected")
+        print("PASS: legacy spread helper rejects invalid/missing market data")
         print("PASS: wrong-side stops and invalid directions fail closed")
         print("PASS: unknown contract value fails closed")
         print("ALL FINAL-STOP SIZING TESTS PASSED")
     finally:
         bot.mt5.order_calc_profit = old_calc
         bot.validate_lot_size = old_validate
+        bot.mt5.symbol_info_tick = old_tick
 
 
 if __name__ == "__main__":
