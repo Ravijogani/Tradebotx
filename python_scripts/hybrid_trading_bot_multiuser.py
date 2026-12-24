@@ -8677,8 +8677,29 @@ def place_ai_trade(local_signal: Dict, account_equity: float, current_daily_pnl:
             actual_risk_pct *= _fill_ratio
             actual_risk_dollars *= _fill_ratio
             logger.warning(f"[PARTIAL FILL] {symbol}: requested={_requested_volume}, filled={lot_size}; residual order cancellation verified")
-        if _execution.fill_price:
-            final_entry = float(_execution.fill_price)
+        final_entry = float(_execution.fill_price)
+        try:
+            _filled_loss = mt5.order_calc_profit(
+                mt5.ORDER_TYPE_BUY if direction == 'BUY' else mt5.ORDER_TYPE_SELL,
+                symbol, lot_size, final_entry, sl,
+            )
+        except Exception:
+            _filled_loss = None
+        if _filled_loss is None or not math.isfinite(float(_filled_loss)):
+            state.execution_uncertain = True
+            _saved = write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, symbol, "could not verify actual filled-volume risk at execution price", _execution.order_ticket, _execution.deal_ticket, lot_size)
+            if not _saved:
+                raise SystemExit("Filled-risk latch persistence failed")
+            return "EXECUTION_UNCERTAIN"
+        actual_risk_dollars = abs(float(_filled_loss))
+        actual_risk_pct = actual_risk_dollars / account_equity * 100.0
+        if actual_risk_pct > risk_limits.PLATFORM_MAX_RISK_PER_TRADE_PERCENT:
+            state.execution_uncertain = True
+            _saved = write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, symbol, "actual filled-volume risk exceeds platform hard cap", _execution.order_ticket, _execution.deal_ticket, lot_size)
+            if not _saved:
+                raise SystemExit("Filled-risk cap latch persistence failed")
+            send_telegram_notification(f"<b>EXECUTION SAFETY HALT</b>\\n{symbol}: verified fill risk exceeds the platform cap; manual intervention required.")
+            return "EXECUTION_UNCERTAIN"
 
         if _execution.status in (ExecutionStatus.FILLED, ExecutionStatus.PARTIALLY_FILLED):
             sl_dist_pts = abs(final_entry - sl)
