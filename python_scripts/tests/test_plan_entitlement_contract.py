@@ -33,7 +33,7 @@ def test_plan_hierarchy_and_strategy_engine_allowlist_are_explicit():
 
 def test_concurrent_strategy_limit_is_checked_server_side():
     assert '.from("user_strategies")' in ACCESS
-    assert '.in("status", ["starting", "running"])' in ACCESS
+    assert '.or("is_running.eq.true,status.in.(starting,running,stopping)")' in ACCESS
     assert 'count ?? 0' in ACCESS
 
 
