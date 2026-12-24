@@ -104,7 +104,17 @@ export const SubscriptionManager = () => {
   };
 
   const canUpgrade = (planPrice: number) => {
-    return planPrice > (currentPlan?.plans?.price || 0);
+    const currentPrice = currentPlan?.plans?.price || 0;
+    const now = Date.now();
+    const expired = !!currentPlan && (
+      !["active", "trial"].includes(currentPlan.status) ||
+      (!!currentPlan.subscription_ends_at && new Date(currentPlan.subscription_ends_at).getTime() <= now) ||
+      (currentPlan.status === "trial" &&
+        (!currentPlan.trial_ends_at || new Date(currentPlan.trial_ends_at).getTime() <= now))
+    );
+    // An expired subscription must be able to renew the same tier; active
+    // users can only move to a more expensive plan from this screen.
+    return planPrice > currentPrice || (expired && planPrice > 0);
   };
 
   if (loading) {
