@@ -9216,8 +9216,35 @@ def execute_aox_layer(symbol: str, direction: str, entry_price: float,
             return 0
 
         result = mt5.order_send(request)
-        ticket = getattr(result, 'order', None) if result else None
-        if result and result.retcode == mt5.TRADE_RETCODE_DONE:
+        _aox_execution = classify_market_order_result(result, mt5)
+        if _aox_execution.status not in (ExecutionStatus.FILLED, ExecutionStatus.PARTIALLY_FILLED):
+            if _aox_execution.status != ExecutionStatus.REJECTED:
+                state.execution_uncertain = True
+                _saved = write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, symbol, _aox_execution.reason, _aox_execution.order_ticket, _aox_execution.deal_ticket, _aox_execution.filled_volume)
+                logger.critical(f"[AOX EXECUTION HALT] {symbol}: {_aox_execution.reason}; durable_latch={_saved}")
+                if not _saved:
+                    raise SystemExit("AOX execution latch persistence failed")
+            return 0
+        _aox_execution = reconcile_market_order_position(mt5, _aox_execution, symbol, MAGIC_NUMBER)
+        if _aox_execution.status == ExecutionStatus.UNRECONCILED:
+            state.execution_uncertain = True
+            _saved = write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, symbol, _aox_execution.reason, _aox_execution.order_ticket, _aox_execution.deal_ticket, _aox_execution.filled_volume)
+            logger.critical(f"[AOX POSITION HALT] {symbol}: {_aox_execution.reason}; durable_latch={_saved}")
+            if not _saved:
+                raise SystemExit("AOX position latch persistence failed")
+            return 0
+        ticket = _aox_execution.position_ticket
+        _requested_volume = float(lot_size)
+        lot_size = float(_aox_execution.filled_volume)
+        if not ticket or _requested_volume <= 0 or lot_size > _requested_volume + 1e-9:
+            state.execution_uncertain = True
+            _saved = write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, symbol, "AOX fill ticket/volume mismatch", _aox_execution.order_ticket, _aox_execution.deal_ticket, lot_size)
+            if not _saved:
+                raise SystemExit("AOX volume latch persistence failed")
+            return 0
+        if _aox_execution.status == ExecutionStatus.PARTIALLY_FILLED:
+            logger.warning(f"[AOX PARTIAL FILL] {symbol}: filled={lot_size}; residual not retried")
+        if _aox_execution.status in (ExecutionStatus.FILLED, ExecutionStatus.PARTIALLY_FILLED):
             logger.info(
                 f"[AOX {layer_name}] {symbol} {direction}: "
                 f"lot={lot_size} ({risk_fraction:.0%} risk) "
