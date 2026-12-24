@@ -57,6 +57,13 @@ def test_otp_verification_attempts_are_capped():
     assert 'SET attempts = attempts + 1' in MIGRATION
 
 
+def test_pre_session_signup_can_reach_the_guarded_verification_endpoint():
+    assert "[functions.verify-otp]" in CONFIG
+    assert "[functions.verify-otp]\\n" in CONFIG
+    section = CONFIG.split("[functions.verify-otp]", 1)[1].split("[", 1)[0]
+    assert "verify_jwt = false" in section
+
+
 def main():
     tests = [value for name, value in globals().items()
              if name.startswith("test_") and callable(value)]
