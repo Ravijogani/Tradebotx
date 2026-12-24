@@ -66,7 +66,7 @@ def test_intraday_order_requires_successful_mt5_preflight():
     body = _function_body(
         SOURCE,
         "def place_intraday_trade(",
-        "\\n# =============================================================================\\n# POSITION MANAGEMENT",
+        "\n# =============================================================================\n# POSITION MANAGEMENT",
     )
     assert "check = mt5.order_check(request)" in body
     assert 'getattr(check, "retcode", None) != 0' in body
