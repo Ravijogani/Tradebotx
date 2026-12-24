@@ -55,7 +55,7 @@ export const MultiAccountManager = () => {
 
       const { data, error } = await supabase
         .from("user_mt5_accounts")
-        .select("*")
+        .select("id, account_name, mt5_account, mt5_server, broker_name, account_size, is_primary, is_active, created_at, updated_at")
         .eq("user_id", user.id)
         .order("created_at", { ascending: true });
 
