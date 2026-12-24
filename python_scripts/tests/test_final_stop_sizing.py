@@ -46,6 +46,21 @@ def main():
         assert too_small["accepted"] is False, too_small
         assert too_small["lot_size"] == 0.0, too_small
 
+        # Wrong-side stops and invalid directions must be rejected before
+        # contract calculation; abs(entry-stop) must not hide a bad thesis.
+        wrong_buy_stop = bot.calculate_verified_order_volume(
+            "TEST", "BUY", 100.0, 101.0, risk_money=100.0, account_equity=10_000.0
+        )
+        wrong_sell_stop = bot.calculate_verified_order_volume(
+            "TEST", "SELL", 100.0, 99.0, risk_money=100.0, account_equity=10_000.0
+        )
+        invalid_side = bot.calculate_verified_order_volume(
+            "TEST", "LONG", 100.0, 99.0, risk_money=100.0, account_equity=10_000.0
+        )
+        assert not wrong_buy_stop["accepted"] and "wrong side" in wrong_buy_stop["reason"], wrong_buy_stop
+        assert not wrong_sell_stop["accepted"] and "wrong side" in wrong_sell_stop["reason"], wrong_sell_stop
+        assert not invalid_side["accepted"] and "direction" in invalid_side["reason"], invalid_side
+
         # If neither broker P&L nor broker tick values are available, fail closed.
         bot.mt5.order_calc_profit = lambda *args: None
         bot.mt5.symbol_info = lambda symbol: None
@@ -58,6 +73,7 @@ def main():
         print("PASS: widened final stop recalculates volume")
         print("PASS: actual risk remains within the original cash budget")
         print("PASS: unaffordable broker minimum is rejected")
+        print("PASS: wrong-side stops and invalid directions fail closed")
         print("PASS: unknown contract value fails closed")
         print("ALL FINAL-STOP SIZING TESTS PASSED")
     finally:
