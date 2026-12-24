@@ -104,6 +104,7 @@ from supabase import create_client, Client
 import market_intelligence as mi
 import bot_control
 import risk_limits
+from execution_reconciliation import (ExecutionStatus, classify_market_order_result, reconcile_market_order_position, read_execution_latch, write_execution_latch)
 import decision_journal as dj
 import structure_tools as st
 
@@ -980,6 +981,11 @@ def scan_for_signal(symbol: str) -> Optional[Dict]:
 
 def place_swing_trade(signal: Dict, account_equity: float) -> bool:
     try:
+        _execution_latch = read_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER)
+        if _execution_latch or getattr(state, 'execution_uncertain', False):
+            logger.critical(f"[SWING EXECUTION HALT] unresolved account execution: {_execution_latch}")
+            return False
+
         symbol = signal['symbol']
         direction = signal['direction']
 
@@ -1035,13 +1041,89 @@ def place_swing_trade(signal: Dict, account_equity: float) -> bool:
             )
             return False
 
-        result = mt5.order_send(request)
-        if not result or result.retcode != mt5.TRADE_RETCODE_DONE:
-            logger.error(f"[ORDER FAILED] {symbol}: {result.comment if result else 'no result'} "
-                         f"({result.retcode if result else '?'})")
+        _account = mt5.account_info()
+        _hedging_mode = getattr(mt5, 'ACCOUNT_MARGIN_MODE_RETAIL_HEDGING', 2)
+        if _account is None or getattr(_account, 'margin_mode', None) != _hedging_mode:
+            logger.error("[SWING EXECUTION HALT] execution requires a hedging account")
             return False
 
-        ticket = result.order
+        result = mt5.order_send(request)
+        _execution = classify_market_order_result(result, mt5)
+        if _execution.status == ExecutionStatus.REJECTED:
+            logger.error(f"[SWING ORDER REJECTED] {symbol}: {getattr(result, 'comment', '')} ({getattr(result, 'retcode', '?')})")
+            return False
+        if _execution.status in (ExecutionStatus.UNKNOWN, ExecutionStatus.UNRECONCILED):
+            state.execution_uncertain = True
+            _saved = write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, symbol, _execution.reason, _execution.order_ticket, _execution.deal_ticket, _execution.filled_volume)
+            logger.critical(f"[SWING EXECUTION HALT] {symbol}: {_execution.reason}; durable_latch={_saved}")
+            if not _saved:
+                raise SystemExit("Swing execution latch persistence failed")
+            send_telegram_message(f"<b>EXECUTION SAFETY HALT</b>\\n{symbol}: broker response uncertain; manual reconciliation required.")
+            return False
+
+        _execution = reconcile_market_order_position(mt5, _execution, symbol, MAGIC_NUMBER)
+        if _execution.status == ExecutionStatus.UNRECONCILED:
+            state.execution_uncertain = True
+            _saved = write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, symbol, _execution.reason, _execution.order_ticket, _execution.deal_ticket, _execution.filled_volume)
+            logger.critical(f"[SWING POSITION HALT] {symbol}: {_execution.reason}; durable_latch={_saved}")
+            if not _saved:
+                raise SystemExit("Swing position latch persistence failed")
+            send_telegram_message(f"<b>EXECUTION SAFETY HALT</b>\\n{symbol}: fill reported but position could not be reconciled.")
+            return False
+
+        ticket = _execution.position_ticket
+        requested_volume = float(lot_size)
+        lot_size = float(_execution.filled_volume)
+        if not ticket or requested_volume <= 0 or lot_size > requested_volume + 1e-9:
+            state.execution_uncertain = True
+            _saved = write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, symbol, "swing fill ticket/volume mismatch", _execution.order_ticket, _execution.deal_ticket, lot_size)
+            if not _saved:
+                raise SystemExit("Swing volume latch persistence failed")
+            return False
+
+        if _execution.status == ExecutionStatus.PARTIALLY_FILLED:
+            try:
+                residual_orders = mt5.orders_get(ticket=_execution.order_ticket)
+            except Exception:
+                residual_orders = None
+            if residual_orders is None:
+                state.execution_uncertain = True
+                _saved = write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, symbol, "could not inspect swing partial-fill residual", _execution.order_ticket, _execution.deal_ticket, lot_size)
+                if not _saved:
+                    raise SystemExit("Swing residual latch persistence failed")
+                return False
+            if residual_orders:
+                remove_result = mt5.order_send({"action": mt5.TRADE_ACTION_REMOVE, "order": _execution.order_ticket})
+                try:
+                    remaining_orders = mt5.orders_get(ticket=_execution.order_ticket)
+                except Exception:
+                    remaining_orders = None
+                if (not remove_result or getattr(remove_result, 'retcode', None) != mt5.TRADE_RETCODE_DONE
+                        or remaining_orders is None or remaining_orders):
+                    state.execution_uncertain = True
+                    _saved = write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, symbol, "swing partial residual could not be cancelled", _execution.order_ticket, _execution.deal_ticket, lot_size)
+                    if not _saved:
+                        raise SystemExit("Swing residual latch persistence failed")
+                    return False
+
+        entry_price = float(_execution.fill_price)
+        try:
+            filled_loss = mt5.order_calc_profit(order_type, symbol, lot_size, entry_price, signal['stop_loss'])
+        except Exception:
+            filled_loss = None
+        if filled_loss is None or not math.isfinite(float(filled_loss)):
+            state.execution_uncertain = True
+            _saved = write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, symbol, "swing filled risk unavailable", _execution.order_ticket, _execution.deal_ticket, lot_size)
+            if not _saved:
+                raise SystemExit("Swing filled-risk latch persistence failed")
+            return False
+        actual_risk_percent = abs(float(filled_loss)) / account_equity * 100.0
+        if actual_risk_percent > risk_limits.PLATFORM_MAX_RISK_PER_TRADE_PERCENT:
+            state.execution_uncertain = True
+            _saved = write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, symbol, "swing actual filled risk exceeds hard cap", _execution.order_ticket, _execution.deal_ticket, lot_size)
+            if not _saved:
+                raise SystemExit("Swing risk-cap latch persistence failed")
+            return False
         logger.info(f"[OK] TRADE OPENED: {symbol} {direction} | Lot: {lot_size} | "
                     f"SL: {signal['stop_loss']:.5f} | TP: {signal['take_profit']:.5f}")
 
