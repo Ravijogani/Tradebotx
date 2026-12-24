@@ -65,6 +65,10 @@ def test_all_engines_halt_on_weekly_baseline_integrity_failure():
         assert "except risk_limits.BaselineIntegrityError" in source, filename
         assert "[RISK HALT] Weekly baseline cannot be trusted" in source, filename
         assert "break" in source[source.index("except risk_limits.BaselineIntegrityError"):source.index("except risk_limits.BaselineIntegrityError") + 700]
+    for filename in ("intraday.py", "structural_swing_pro.py"):
+        source = (ROOT / filename).read_text(encoding="utf-8")
+        assert "[RISK HALT] Durable daily equity baseline unavailable at startup" in source
+        assert "Durable daily equity baseline unavailable; stopping" in source
 
 
 def main():
