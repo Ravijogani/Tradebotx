@@ -8269,7 +8269,11 @@ def place_ai_trade(local_signal: Dict, account_equity: float, current_daily_pnl:
                 logger.warning(f"[EXEC GATE] {symbol} {direction} rejected by quality filter: {quality_reason}")
                 return False
         except Exception as _qe:
-            logger.debug(f"[QUALITY FILTER] Check skipped on {symbol}: {_qe}")
+            # A failed quality check is missing safety information, not
+            # permission to trade. Fail closed so an exception cannot bypass
+            # the scalping quality gate.
+            logger.error(f"[QUALITY FILTER] {symbol}: check failed; rejecting candidate: {_qe}")
+            return False
 
         # 2. EXECUTION PARAMETERS
         # ---------------------------------------------------------------------
