@@ -313,39 +313,66 @@ def _weekly_baseline_path(data_dir: str) -> str:
     return os.path.join(data_dir, 'weekly_equity_baseline.json')
 
 
+class BaselineIntegrityError(RuntimeError):
+    """Raised when a persisted risk baseline cannot be trusted."""
+
+
 def load_or_init_weekly_baseline(data_dir: str, current_equity: float,
                                  week_key: Optional[str] = None) -> Tuple[float, str]:
     """
-    Restart-safe weekly-loss baseline, same contract as the daily one:
-    reuse the stored baseline while we're still in the same ISO week, and
-    only start a fresh one on a genuine new week. Without this a bot
-    restarted mid-week would re-baseline from whatever equity survived and
-    hand the account a fresh 10% to lose on top of what it already lost.
+    Restart-safe weekly-loss baseline.
 
-    Returns (baseline_equity, week_key).
+    A missing file is a legitimate first start. A present but unreadable,
+    malformed, non-finite or non-positive baseline is NOT a first start:
+    silently replacing it would reset the weekly loss allowance. In that case
+    callers must halt the engine and require operator review.
     """
     week_key = week_key or iso_week_key()
+    if not isinstance(current_equity, (int, float)) or not math.isfinite(current_equity) or current_equity <= 0:
+        raise BaselineIntegrityError("current equity is invalid; cannot establish weekly baseline")
+
+    path = _weekly_baseline_path(data_dir)
     try:
-        with open(_weekly_baseline_path(data_dir), 'r', encoding='utf-8') as f:
+        with open(path, 'r', encoding='utf-8') as f:
             saved = json.load(f)
-        if (saved.get('week') == week_key
-                and isinstance(saved.get('baseline'), (int, float))
-                and saved['baseline'] > 0):
-            return float(saved['baseline']), week_key
-    except (FileNotFoundError, json.JSONDecodeError, KeyError, TypeError, OSError):
-        pass
+    except FileNotFoundError:
+        if not persist_weekly_baseline(data_dir, week_key, float(current_equity)):
+            raise BaselineIntegrityError("weekly baseline file is missing and could not be persisted")
+        return float(current_equity), week_key
+    except (json.JSONDecodeError, UnicodeDecodeError, OSError) as exc:
+        raise BaselineIntegrityError(f"weekly baseline is unreadable or corrupt: {exc}") from exc
 
-    persist_weekly_baseline(data_dir, week_key, current_equity)
-    return current_equity, week_key
+    if not isinstance(saved, dict) or not isinstance(saved.get('week'), str):
+        raise BaselineIntegrityError("weekly baseline file has an invalid structure")
+
+    baseline = saved.get('baseline')
+    if (
+        isinstance(baseline, bool)
+        or not isinstance(baseline, (int, float))
+        or not math.isfinite(baseline)
+        or baseline <= 0
+    ):
+        raise BaselineIntegrityError("weekly baseline value is invalid; refusing to reset loss allowance")
+
+    if saved['week'] == week_key:
+        return float(baseline), week_key
+
+    # A structurally valid baseline from an earlier ISO week is a genuine
+    # rollover, so it is safe to establish the new week's starting equity.
+    if not persist_weekly_baseline(data_dir, week_key, float(current_equity)):
+        raise BaselineIntegrityError("new weekly baseline could not be persisted")
+    return float(current_equity), week_key
 
 
-def persist_weekly_baseline(data_dir: str, week_key: str, baseline: float) -> None:
+def persist_weekly_baseline(data_dir: str, week_key: str, baseline: float) -> bool:
     try:
         os.makedirs(data_dir, exist_ok=True)
         with open(_weekly_baseline_path(data_dir), 'w', encoding='utf-8') as f:
             json.dump({'week': week_key, 'baseline': baseline}, f)
+        return True
     except OSError as e:
-        print(f"[BASELINE] WARNING: could not persist weekly equity baseline: {e}")
+        print(f"[BASELINE] ERROR: could not persist weekly equity baseline: {e}")
+        return False
 
 
 # =============================================================================
