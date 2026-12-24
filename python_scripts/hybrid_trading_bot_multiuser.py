@@ -12011,7 +12011,7 @@ def check_swappy_expirations():
                 continue
             to_remove.append(ticket)
             continue
-        sym  = info['symbol']        sym  = info['symbol']
+        sym  = info['symbol']
         tick = mt5.symbol_info_tick(sym)
         if not tick: continue
         cur  = tick.bid
