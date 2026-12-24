@@ -260,7 +260,7 @@ if __name__ == "__main__":
 class FakePendingMT5:
     DEAL_ENTRY_IN = 0
     ORDER_STATE_CANCELED = 2
-    ORDER_STATE_EXPIRED = 3
+    ORDER_STATE_EXPIRED = 6
     ORDER_STATE_REJECTED = 5
 
     def __init__(self, deals=None, positions=None, orders=None):
