@@ -6,6 +6,9 @@ cannot be joined through its deal's position_id remains UNCERTAIN and must not
 be retried as though no fill occurred.
 """
 from dataclasses import dataclass
+import json
+import os
+import tempfile
 from enum import Enum
 import math
 from typing import Any, Optional
@@ -204,3 +207,61 @@ def reconcile_market_order_position(
         fill_price=outcome.fill_price,
         reason=reason,
     )
+
+
+
+def execution_latch_path(data_dir: str, account_login: Any, account_server: str) -> str:
+    """Stable per-account latch path; never contains credentials."""
+    import hashlib
+    identity = f"{account_login}|{account_server}".encode("utf-8")
+    key = hashlib.sha256(identity).hexdigest()[:24]
+    return os.path.join(data_dir, f"execution_uncertain_{key}.json")
+
+
+def read_execution_latch(data_dir: str, account_login: Any, account_server: str) -> Optional[dict]:
+    """Return the durable unresolved-execution record; corrupt state fails closed."""
+    path = execution_latch_path(data_dir, account_login, account_server)
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            payload = json.load(handle)
+        if not isinstance(payload, dict) or payload.get("status") != "UNRESOLVED":
+            return {"status": "UNRESOLVED", "reason": "invalid execution latch contents"}
+        return payload
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, TypeError):
+        return {"status": "UNRESOLVED", "reason": "execution latch unreadable; operator review required"}
+
+
+def write_execution_latch(
+    data_dir: str, account_login: Any, account_server: str,
+    symbol: str, reason: str, order_ticket: Optional[int] = None,
+    deal_ticket: Optional[int] = None, filled_volume: float = 0.0,
+) -> bool:
+    """Atomically persist unresolved exposure before the caller returns."""
+    path = execution_latch_path(data_dir, account_login, account_server)
+    payload = {
+        "status": "UNRESOLVED",
+        "symbol": str(symbol),
+        "reason": str(reason)[:500],
+        "order_ticket": _positive_int(order_ticket),
+        "deal_ticket": _positive_int(deal_ticket),
+        "filled_volume": float(filled_volume) if math.isfinite(float(filled_volume or 0.0)) else 0.0,
+    }
+    temp_path = None
+    try:
+        os.makedirs(data_dir, exist_ok=True)
+        fd, temp_path = tempfile.mkstemp(prefix=".execution-latch-", suffix=".tmp", dir=data_dir)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, sort_keys=True)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_path, path)
+        return True
+    except (OSError, ValueError, TypeError, OverflowError):
+        if temp_path:
+            try:
+                os.unlink(temp_path)
+            except OSError:
+                pass
+        return False
