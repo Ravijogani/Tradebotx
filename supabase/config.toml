@@ -30,6 +30,11 @@ verify_jwt = true
 [functions.send-otp]
 verify_jwt = false
 
+[functions.verify-otp]
+# Signup OTP verification occurs before the user has an authenticated session.
+# The function validates the code server-side and uses the service role internally.
+verify_jwt = false
+
 [functions.send-welcome-email]
 verify_jwt = false
 
