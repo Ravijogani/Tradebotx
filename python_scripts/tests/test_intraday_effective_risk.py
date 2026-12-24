@@ -41,7 +41,7 @@ def test_failed_validation_does_not_consume_narrative_stack_capacity():
 
 def test_narrative_stack_is_registered_only_after_confirmed_order():
     body = _execution_body()
-    order_success = body.index("if result and result.retcode == mt5.TRADE_RETCODE_DONE:")
+    order_success = body.index("if _execution.status in (ExecutionStatus.FILLED, ExecutionStatus.PARTIALLY_FILLED):")
     stack_register = body.index("state.register_stack_trade(")
     assert stack_register > order_success
 
