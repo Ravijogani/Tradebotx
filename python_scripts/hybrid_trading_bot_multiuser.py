@@ -8648,10 +8648,35 @@ def place_ai_trade(local_signal: Dict, account_equity: float, current_daily_pnl:
             write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, symbol, "broker fill volume exceeds submitted volume", _execution.order_ticket, _execution.deal_ticket, lot_size)
             return "EXECUTION_UNCERTAIN"
         if _execution.status == ExecutionStatus.PARTIALLY_FILLED:
+            # A partial market execution can leave residual volume working
+            # under the original order ticket on RETURN-capable venues.
+            # Cancel and verify any remainder before the bot resumes entries.
+            try:
+                _residual_orders = mt5.orders_get(ticket=_execution.order_ticket)
+            except Exception:
+                _residual_orders = None
+            if _residual_orders is None:
+                state.execution_uncertain = True
+                _saved = write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, symbol, "could not verify residual order after partial fill", _execution.order_ticket, _execution.deal_ticket, lot_size)
+                if not _saved:
+                    raise SystemExit("Partial-fill residual latch persistence failed")
+                return "EXECUTION_UNCERTAIN"
+            if _residual_orders:
+                _cancelled = order_delete_compat(_execution.order_ticket)
+                try:
+                    _remaining_orders = mt5.orders_get(ticket=_execution.order_ticket)
+                except Exception:
+                    _remaining_orders = None
+                if not _cancelled or _remaining_orders is None or _remaining_orders:
+                    state.execution_uncertain = True
+                    _saved = write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, symbol, "partial fill residual order could not be cancelled and verified", _execution.order_ticket, _execution.deal_ticket, lot_size)
+                    if not _saved:
+                        raise SystemExit("Partial-fill residual latch persistence failed")
+                    return "EXECUTION_UNCERTAIN"
             _fill_ratio = lot_size / _requested_volume
             actual_risk_pct *= _fill_ratio
             actual_risk_dollars *= _fill_ratio
-            logger.warning(f"[PARTIAL FILL] {symbol}: requested={_requested_volume}, filled={lot_size}; residual is not retried automatically")
+            logger.warning(f"[PARTIAL FILL] {symbol}: requested={_requested_volume}, filled={lot_size}; residual order cancellation verified")
         if _execution.fill_price:
             final_entry = float(_execution.fill_price)
 
@@ -8687,7 +8712,7 @@ def place_ai_trade(local_signal: Dict, account_equity: float, current_daily_pnl:
             )
             async_logger.log_trade_async({
                 'timestamp': datetime.utcnow().isoformat(), 'ticket': ticket, 'symbol': symbol,
-                'direction': direction, 'entry_price': request['price'], 'stop_loss': sl,
+                'direction': direction, 'entry_price': final_entry, 'stop_loss': sl,
                 # BUG FIX: this was hardcoded 'EDGE_ENGINE' for every trade that flows
                 # through this shared pipeline -- i.e. BOTH Shaakuni SSM and EMA Scalp
                 # Cross, the two live strategies that call place_ai_trade(). Since
