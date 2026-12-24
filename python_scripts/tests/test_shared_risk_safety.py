@@ -140,6 +140,16 @@ def test_main_execution_volume_guard_fails_closed():
 
 
 
+def test_scalping_quality_filter_fails_closed_on_exception():
+    start = MAIN_SOURCE.index("# B3. SCALPING QUALITY FILTER")
+    end = MAIN_SOURCE.index("# 2. EXECUTION PARAMETERS", start)
+    block = MAIN_SOURCE[start:end]
+    assert "except Exception as _qe:" in block
+    error_path = block[block.index("except Exception as _qe:"):]
+    assert "return False" in error_path
+    assert "Check skipped" not in error_path
+
+
 def test_main_execution_rejects_invalid_equity_and_risk_override():
     start = MAIN_SOURCE.index("def place_ai_trade(")
     end = MAIN_SOURCE.index("\ndef ", start + 5)
@@ -172,6 +182,7 @@ check("intraday AI validation is optional and provider failures never fabricate 
 check("intraday and swing sizing use broker P&L and fail-closed volume flooring", test_secondary_bots_use_broker_pnl_for_risk_sizing)
 check("all bot tiers use persistent full-date daily baselines", test_all_bot_tiers_use_persistent_full_date_baseline)
 check("primary bot volume validation fails closed below minimum or on margin errors", test_main_execution_volume_guard_fails_closed)
+check("scalping quality filter fails closed on exceptions", test_scalping_quality_filter_fails_closed_on_exception)
 check("primary bot rejects invalid equity and risk overrides before sizing", test_main_execution_rejects_invalid_equity_and_risk_override)
 check("primary bot final execution cap uses the shared per-trade constant", test_main_final_hard_cap_uses_shared_constant)
 check("per-trade ceiling is shared and user overrides can only tighten", test_per_trade_limit_is_shared_and_stricter_only)
