@@ -8620,6 +8620,8 @@ def place_ai_trade(local_signal: Dict, account_equity: float, current_daily_pnl:
             state.execution_uncertain = True
             _latched = write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, symbol, _execution.reason, _execution.order_ticket, _execution.deal_ticket, _execution.filled_volume)
             logger.critical(f"[EXECUTION UNCERTAIN] {symbol}: {_execution.reason}; durable_latch={_latched}")
+            if not _latched:
+                raise SystemExit("Execution latch could not be persisted; terminating bot process.")
             send_telegram_notification(f"<b>EXECUTION SAFETY HALT</b>\\n{symbol}: broker response could not be reconciled. All new entries are blocked pending manual broker review.")
             return "EXECUTION_UNCERTAIN"
 
@@ -8628,6 +8630,8 @@ def place_ai_trade(local_signal: Dict, account_equity: float, current_daily_pnl:
             state.execution_uncertain = True
             _latched = write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, symbol, _execution.reason, _execution.order_ticket, _execution.deal_ticket, _execution.filled_volume)
             logger.critical(f"[POSITION RECONCILIATION HALT] {symbol}: {_execution.reason}; durable_latch={_latched}")
+            if not _latched:
+                raise SystemExit("Execution latch could not be persisted; terminating bot process.")
             send_telegram_notification(f"<b>EXECUTION SAFETY HALT</b>\\n{symbol}: fill reported but position identity could not be confirmed. Manual broker reconciliation required.")
             return "EXECUTION_UNCERTAIN"
 
