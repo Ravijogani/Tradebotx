@@ -39,6 +39,24 @@ def test_ui_calls_verification_rpc_and_limits_code_to_six_digits():
     assert "slice(0, 6)" in OTP_UI
 
 
+def test_browser_verification_uses_service_role_edge_function():
+    assert "supabase.functions.invoke('verify-otp'" in (ROOT.parent / "src/components/auth/OTPVerification.tsx").read_text(encoding="utf-8")
+    assert 'verify_otp_secure' in VERIFY
+    assert 'SUPABASE_SERVICE_ROLE_KEY' in VERIFY
+
+
+def test_otp_table_and_sql_functions_are_not_publicly_mutable():
+    assert 'REVOKE ALL ON TABLE public.user_otps FROM PUBLIC, anon, authenticated' in MIGRATION
+    assert 'REVOKE ALL ON FUNCTION public.generate_otp(text, uuid, text) FROM PUBLIC, anon, authenticated' in MIGRATION
+    assert 'REVOKE ALL ON FUNCTION public.verify_otp_secure(text, text, text) FROM PUBLIC, anon, authenticated' in MIGRATION
+    assert 'GRANT EXECUTE ON FUNCTION public.verify_otp_secure(text, text, text) TO service_role' in MIGRATION
+
+
+def test_otp_verification_attempts_are_capped():
+    assert 'attempts < 5' in MIGRATION
+    assert 'SET attempts = attempts + 1' in MIGRATION
+
+
 def main():
     tests = [value for name, value in globals().items()
              if name.startswith("test_") and callable(value)]
