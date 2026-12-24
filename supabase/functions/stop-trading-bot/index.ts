@@ -49,7 +49,77 @@ serve(async (req) => {
     // If already stopped, still try to clean up on remote server but don't throw error
     const alreadyStopped = !userStrategy.is_running;
 
-    // Update user_strategy record (only if not already stopped)
+    // A database flag is not proof that the MT5 worker stopped. Ask the
+    // process manager first, and only commit the stopped state after it
+    // confirms termination (or confirms there is no registered process).
+    const botManagerUrl = Deno.env.get('LIGHTSAIL_BOT_MANAGER_URL');
+    const botManagerSecret = Deno.env.get('BOT_MANAGER_SECRET');
+    if (!botManagerUrl || !botManagerSecret) {
+      return new Response(JSON.stringify({
+        success: false,
+        error: 'Bot manager is not configured; remote stop cannot be confirmed. The dashboard status was not changed.',
+      }), {
+        status: 503,
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+      });
+    }
+
+    let remoteStopConfirmed = false;
+    try {
+      const stopResponse = await fetch(`${botManagerUrl}/bot/stop`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${botManagerSecret}`,
+        },
+        body: JSON.stringify({
+          user_id: user.id,
+          strategy_id: userStrategy.strategy_id,
+          user_strategy_id: userStrategyId,
+        }),
+        signal: AbortSignal.timeout(10000),
+      });
+
+      const responseText = await stopResponse.text();
+      let stopResult: any = {};
+      try { stopResult = JSON.parse(responseText); } catch { /* retain text for diagnostics */ }
+
+      if (stopResponse.ok && stopResult?.success === true) {
+        remoteStopConfirmed = true;
+      } else if (
+        stopResponse.status === 400 &&
+        responseText.toLowerCase().includes('no bot running')
+      ) {
+        // Idempotent stop: manager has positively confirmed no process is
+        // registered for this user/strategy.
+        remoteStopConfirmed = true;
+      } else {
+        throw new Error(`Bot manager returned ${stopResponse.status}: ${responseText}`);
+      }
+    } catch (stopError) {
+      const detail = stopError instanceof Error ? stopError.message : String(stopError);
+      console.error('Remote bot stop could not be confirmed:', detail);
+      return new Response(JSON.stringify({
+        success: false,
+        error: `Remote bot stop could not be confirmed: ${detail}. Dashboard status was not changed.`,
+      }), {
+        status: 503,
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+      });
+    }
+
+    if (!remoteStopConfirmed) {
+      return new Response(JSON.stringify({
+        success: false,
+        error: 'Remote bot stop was not confirmed. Dashboard status was not changed.',
+      }), {
+        status: 503,
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+      });
+    }
+
+    // Only now update the database state. A failed remote request must never
+    // be represented as a stopped bot in the dashboard.
     if (!alreadyStopped) {
       const { error: updateError } = await supabaseClient
         .from('user_strategies')
@@ -59,51 +129,13 @@ serve(async (req) => {
           bot_pid: null,
           stopped_at: new Date().toISOString(),
         })
-        .eq('id', userStrategyId);
+        .eq('id', userStrategyId)
+        .eq('user_id', user.id);
 
       if (updateError) throw updateError;
-      console.log(`User strategy stopped in database: ${userStrategyId}`);
+      console.log(`Remote process stopped and database state updated: ${userStrategyId}`);
     } else {
-      console.log(`User strategy was already stopped in database: ${userStrategyId}`);
-    }
-
-    // Call the Lightsail bot manager to actually stop the Python bot
-    const botManagerUrl = Deno.env.get('LIGHTSAIL_BOT_MANAGER_URL');
-    const botManagerSecret = Deno.env.get('BOT_MANAGER_SECRET');
-    
-    if (botManagerUrl && botManagerSecret) {
-      try {
-        console.log(`Calling bot manager to stop bot: ${botManagerUrl}`);
-        
-        const stopResponse = await fetch(`${botManagerUrl}/bot/stop`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'Authorization': `Bearer ${botManagerSecret}`,
-          },
-          body: JSON.stringify({
-            user_id: user.id,
-            strategy_id: userStrategy.strategy_id,
-            user_strategy_id: userStrategyId,
-          }),
-        });
-
-        if (!stopResponse.ok) {
-          const errorText = await stopResponse.text();
-          console.error(`Bot manager stop failed: ${stopResponse.status} - ${errorText}`);
-          throw new Error(`Failed to stop bot on remote server: ${errorText}`);
-        }
-
-        const stopResult = await stopResponse.json();
-        console.log(`Bot stopped successfully on Lightsail:`, stopResult);
-      } catch (fetchError) {
-        console.error('Error calling bot manager:', fetchError);
-        // Don't throw - database already updated, just log the error
-        // The bot might have already crashed or stopped on its own
-        console.warn('Bot manager communication failed, but database updated. Bot may need manual cleanup.');
-      }
-    } else {
-      console.warn('LIGHTSAIL_BOT_MANAGER_URL or BOT_MANAGER_SECRET not configured. Bot stop only updated database.');
+      console.log(`Remote process confirmed absent for already-stopped strategy: ${userStrategyId}`);
     }
 
     // Get user setup and profile for notifications
