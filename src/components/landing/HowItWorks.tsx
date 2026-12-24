@@ -5,22 +5,22 @@ const steps = [
   {
     icon: UserPlus,
     title: "Sign Up & Choose Plan",
-    description: "Create your account and select a plan that fits your trading goals. Start with our free plan or try Pro/Enterprise with a trial period.",
+    description: "Create your account, verify your email and choose Free, Pro or Enterprise. Pro and Enterprise currently include a 7-day trial.",
   },
   {
     icon: Settings,
-    title: "Configure MT5 Account",
-    description: "Connect your MetaTrader 5 account securely. Set your risk parameters, position limits, and trading preferences.",
+    title: "Connect an MT5 Demo Account",
+    description: "Enter your MT5 login, password and server, configure your risk preferences, then wait for account setup approval. The initial release accepts demo accounts only.",
   },
   {
     icon: Play,
     title: "Select & Start Strategy",
-    description: "Choose from our tested strategies based on your plan. Click start and let the AI bot begin trading on your behalf.",
+    description: "Choose an active strategy included in your plan. The server checks your subscription, setup approval, broker restrictions and engine mapping before starting the correct MT5 bot.",
   },
   {
     icon: TrendingUp,
-    title: "Monitor & Profit",
-    description: "Watch your trades in real-time on the dashboard. Track performance, profits, and let the bot optimize your trading.",
+    title: "Monitor & Manage",
+    description: "Monitor bot state, positions, trade history and risk events from the dashboard. Automation does not guarantee profits; review open positions and account exposure regularly.",
   },
 ];
 
