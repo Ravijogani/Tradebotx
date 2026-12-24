@@ -234,10 +234,8 @@ def t18():
     assert j > i, "breakeven failure branch boundary not found"
     body = SRC[i:j]
     failure = body.split('else:', 1)[-1]
-    assert 'state.be_moved.add(ticket)' not in failure, \\
-        "failed broker modification is still latched as breakeven complete"
-    assert "update_metadata(ticket, {'be_moved': True})" not in failure, \\
-        "failed broker modification is still persisted as complete"
+    assert 'state.be_moved.add(ticket)' not in failure, "failed broker modification is still latched as breakeven complete"
+    assert "update_metadata(ticket, {'be_moved': True})" not in failure, "failed broker modification is still persisted as complete"
     assert 'will retry on the next cycle' in failure, \\
         "failure path does not explain that retry is expected"
 check("failed breakeven modification remains retryable", t18)
