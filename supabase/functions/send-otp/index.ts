@@ -16,75 +16,68 @@ serve(async (req) => {
     const supabaseServiceKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!;
     const supabase = createClient(supabaseUrl, supabaseServiceKey);
 
-    const { email, otp_code, otp_type, otpType = 'signup' } = await req.json();
+    const { email: rawEmail, otp_type, otpType = 'signup' } = await req.json();
+    const email = typeof rawEmail === 'string' ? rawEmail.trim().toLowerCase() : '';
     const finalOtpType = otp_type || otpType;
+    const allowedOtpTypes = new Set(['signup', 'login', 'admin_login', 'forgot-password']);
 
-    // Rate limiting: 5 OTP requests per 60 seconds per IP
-    const clientIp = req.headers.get('x-forwarded-for') || req.headers.get('x-real-ip') || 'unknown';
-    const rateLimitKey = `otp:${clientIp}`;
-    
-    const { data: rateLimitCheck, error: rateLimitError } = await supabase
-      .rpc('check_rate_limit', {
-        p_key: rateLimitKey,
-        p_max_requests: 5,
-        p_window_seconds: 60
+    if (!email || email.length > 254 || !/^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(email)) {
+      return new Response(JSON.stringify({ error: 'A valid email address is required' }), {
+        status: 400,
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
       });
-
-    if (rateLimitError) {
-      console.error('Rate limit check failed:', rateLimitError);
-    } else if (rateLimitCheck && rateLimitCheck.length > 0 && !rateLimitCheck[0].allowed) {
-      return new Response(
-        JSON.stringify({ error: 'Too many requests. Please try again later.' }),
-        {
-          status: 429,
-          headers: { ...corsHeaders, 'Content-Type': 'application/json' }
-        }
-      );
     }
-
-    // Email-based rate limiting: 3 OTPs per email per hour
-    const emailRateLimitKey = `otp:email:${email}`;
-    const { data: emailRateLimitCheck } = await supabase
-      .rpc('check_rate_limit', {
-        p_key: emailRateLimitKey,
-        p_max_requests: 3,
-        p_window_seconds: 3600
+    if (typeof finalOtpType !== 'string' || !allowedOtpTypes.has(finalOtpType)) {
+      return new Response(JSON.stringify({ error: 'Unsupported OTP purpose' }), {
+        status: 400,
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
       });
-
-    if (emailRateLimitCheck && emailRateLimitCheck.length > 0 && !emailRateLimitCheck[0].allowed) {
-      return new Response(
-        JSON.stringify({ error: 'Too many OTP requests for this email. Please try again later.' }),
-        {
-          status: 429,
-          headers: { ...corsHeaders, 'Content-Type': 'application/json' }
-        }
-      );
     }
 
-    if (!email) {
-      throw new Error('Email is required');
-    }
+    // Both rate-limit checks are mandatory. If the limiter is unavailable or
+    // returns an unexpected payload, fail closed instead of silently allowing
+    // unlimited OTP generation/email delivery.
+    const clientIp = req.headers.get('cf-connecting-ip')
+      || req.headers.get('x-real-ip')
+      || req.headers.get('x-forwarded-for')?.split(',')[0]?.trim()
+      || 'unknown';
 
-    let otpCode = otp_code;
-    
-    // Generate OTP only if not provided
-    if (!otpCode) {
-      const { data: otpData, error: otpError } = await supabase
-        .rpc('generate_otp', {
-          p_email: email,
-          p_otp_type: finalOtpType
-        });
-
-      if (otpError) {
-        console.error('Error generating OTP:', otpError);
-        throw otpError;
+    const checkLimit = async (key: string, maxRequests: number, windowSeconds: number) => {
+      const { data, error } = await supabase.rpc('check_rate_limit', {
+        p_key: key,
+        p_max_requests: maxRequests,
+        p_window_seconds: windowSeconds,
+      });
+      if (error || !Array.isArray(data) || data.length === 0 || typeof data[0]?.allowed !== 'boolean') {
+        console.error('OTP rate limiter unavailable or returned invalid data:', error);
+        throw new Error('OTP verification service is temporarily unavailable. Please try again shortly.');
       }
+      return data[0].allowed as boolean;
+    };
 
-      otpCode = otpData[0]?.otp_code;
+    const ipAllowed = await checkLimit(`otp:${clientIp}`, 5, 60);
+    const emailAllowed = await checkLimit(`otp:email:${email}`, 3, 3600);
+    if (!ipAllowed || !emailAllowed) {
+      return new Response(JSON.stringify({ error: 'Too many verification requests. Please try again later.' }), {
+        status: 429,
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+      });
     }
-    
-    console.log('OTP for:', email, 'Type:', finalOtpType, 'Code provided:', !!otp_code);
 
+    // OTP values are generated and stored only by the database function.
+    // Never accept a caller-supplied code as the code to deliver.
+    const { data: otpData, error: otpError } = await supabase.rpc('generate_otp', {
+      p_email: email,
+      p_otp_type: finalOtpType,
+    });
+    if (otpError || !Array.isArray(otpData) || typeof otpData[0]?.otp_code !== 'string') {
+      console.error('Error generating OTP:', otpError);
+      throw new Error('Unable to generate a verification code. Please try again.');
+    }
+    const otpCode = otpData[0].otp_code;
+
+    console.log('OTP generated for:', email, 'Type:', finalOtpType);
+    
     // Get SMTP configuration
     const smtpHost = Deno.env.get('SMTP_HOST');
     const smtpPort = parseInt(Deno.env.get('SMTP_PORT') || '587');
@@ -113,7 +106,7 @@ serve(async (req) => {
     const subject = subjects[finalOtpType as keyof typeof subjects] || 'Verification Code - TradeBotX';
     const preheader = preheaders[finalOtpType as keyof typeof preheaders] || 'Your verification code';
     const emailBody = getEmailTemplate(
-      otpEmailContent(otpCode, otpType as 'signup' | 'login' | 'forgot-password'),
+      otpEmailContent(otpCode, finalOtpType as 'signup' | 'login' | 'forgot-password'),
       preheader
     );
 
