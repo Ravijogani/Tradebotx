@@ -104,7 +104,7 @@ export async function assertStrategyAccess(
       .select("id", { count: "exact", head: true })
       .eq("user_id", userId)
       .neq("strategy_id", strategyId)
-      .in("status", ["starting", "running"]);
+      .or("is_running.eq.true,status.in.(starting,running,stopping)");
 
     if (countError) throw new Error("Unable to verify active strategy limit: " + countError.message);
     if ((count ?? 0) >= maxStrategies) {
