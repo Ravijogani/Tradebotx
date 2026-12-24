@@ -9295,7 +9295,46 @@ def execute_aox_layer(symbol: str, direction: str, entry_price: float,
                 raise SystemExit("AOX volume latch persistence failed")
             return 0
         if _aox_execution.status == ExecutionStatus.PARTIALLY_FILLED:
-            logger.warning(f"[AOX PARTIAL FILL] {symbol}: filled={lot_size}; residual not retried")
+            try:
+                _residual_orders = mt5.orders_get(ticket=_aox_execution.order_ticket)
+            except Exception:
+                _residual_orders = None
+            if _residual_orders is None:
+                state.execution_uncertain = True
+                _saved = write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, symbol, "AOX partial-fill residual could not be inspected", _aox_execution.order_ticket, _aox_execution.deal_ticket, lot_size)
+                if not _saved:
+                    raise SystemExit("AOX residual latch persistence failed")
+                return 0
+            if _residual_orders:
+                _cancelled = order_delete_compat(_aox_execution.order_ticket)
+                try:
+                    _remaining = mt5.orders_get(ticket=_aox_execution.order_ticket)
+                except Exception:
+                    _remaining = None
+                if not _cancelled or _remaining is None or _remaining:
+                    state.execution_uncertain = True
+                    _saved = write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, symbol, "AOX partial residual cancellation could not be verified", _aox_execution.order_ticket, _aox_execution.deal_ticket, lot_size)
+                    if not _saved:
+                        raise SystemExit("AOX residual latch persistence failed")
+                    return 0
+            logger.warning(f"[AOX PARTIAL FILL] {symbol}: filled={lot_size}; residual cancellation verified")
+        price = float(_aox_execution.fill_price)
+        try:
+            _filled_loss = mt5.order_calc_profit(order_type, symbol, lot_size, price, sl)
+        except Exception:
+            _filled_loss = None
+        if _filled_loss is None or not math.isfinite(float(_filled_loss)):
+            state.execution_uncertain = True
+            _saved = write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, symbol, "AOX filled risk unavailable", _aox_execution.order_ticket, _aox_execution.deal_ticket, lot_size)
+            if not _saved:
+                raise SystemExit("AOX filled-risk latch persistence failed")
+            return 0
+        if abs(float(_filled_loss)) > risk_amount:
+            state.execution_uncertain = True
+            _saved = write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, symbol, "AOX actual filled risk exceeds layer allocation", _aox_execution.order_ticket, _aox_execution.deal_ticket, lot_size)
+            if not _saved:
+                raise SystemExit("AOX risk-allocation latch persistence failed")
+            return 0
         if _aox_execution.status in (ExecutionStatus.FILLED, ExecutionStatus.PARTIALLY_FILLED):
             logger.info(
                 f"[AOX {layer_name}] {symbol} {direction}: "
