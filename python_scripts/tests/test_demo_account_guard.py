@@ -9,36 +9,36 @@ sys.path.insert(0, str(ROOT))
 import risk_limits
 
 
-def test_demo_account_is_allowed_by_default(monkeypatch):
-    monkeypatch.delenv("TRADEBOTX_ALLOW_LIVE_TRADING", raising=False)
+def test_demo_account_is_allowed_by_default():
+    os.environ.pop("TRADEBOTX_ALLOW_LIVE_TRADING", None)
     ok, reason = risk_limits.validate_demo_account(SimpleNamespace(trade_mode=0))
     assert ok
     assert "demo" in reason.lower()
 
 
-def test_real_account_is_rejected_by_default(monkeypatch):
-    monkeypatch.delenv("TRADEBOTX_ALLOW_LIVE_TRADING", raising=False)
+def test_real_account_is_rejected_by_default():
+    os.environ.pop("TRADEBOTX_ALLOW_LIVE_TRADING", None)
     ok, reason = risk_limits.validate_demo_account(SimpleNamespace(trade_mode=2))
     assert not ok
     assert "real" in reason.lower()
 
 
-def test_contest_account_is_not_mistaken_for_demo(monkeypatch):
-    monkeypatch.delenv("TRADEBOTX_ALLOW_LIVE_TRADING", raising=False)
+def test_contest_account_is_not_mistaken_for_demo():
+    os.environ.pop("TRADEBOTX_ALLOW_LIVE_TRADING", None)
     ok, reason = risk_limits.validate_demo_account(SimpleNamespace(trade_mode=1))
     assert not ok
     assert "contest" in reason.lower()
 
 
-def test_missing_account_metadata_fails_closed(monkeypatch):
-    monkeypatch.delenv("TRADEBOTX_ALLOW_LIVE_TRADING", raising=False)
+def test_missing_account_metadata_fails_closed():
+    os.environ.pop("TRADEBOTX_ALLOW_LIVE_TRADING", None)
     assert risk_limits.validate_demo_account(None)[0] is False
     assert risk_limits.validate_demo_account(SimpleNamespace(login=123))[0] is False
     assert risk_limits.validate_demo_account(SimpleNamespace(trade_mode="unknown"))[0] is False
 
 
-def test_live_account_requires_explicit_operator_override(monkeypatch):
-    monkeypatch.setenv("TRADEBOTX_ALLOW_LIVE_TRADING", "1")
+def test_live_account_requires_explicit_operator_override():
+    os.environ["TRADEBOTX_ALLOW_LIVE_TRADING"] = "1"
     ok, reason = risk_limits.validate_demo_account(SimpleNamespace(trade_mode=2))
     assert ok
     assert "explicitly enabled" in reason
@@ -53,3 +53,22 @@ def test_all_mt5_engines_apply_demo_gate_during_initialization():
         source = (ROOT / filename).read_text(encoding="utf-8")
         assert "risk_limits.validate_demo_account(account_info)" in source, filename
         assert "[DEMO SAFETY]" in source, filename
+
+
+def main():
+    tests = [value for name, value in globals().items()
+             if name.startswith("test_") and callable(value)]
+    failures = []
+    for test in tests:
+        try:
+            test()
+            print(f"PASS: {test.__name__}")
+        except Exception as exc:
+            failures.append((test.__name__, exc))
+            print(f"FAIL: {test.__name__}: {type(exc).__name__}: {exc}")
+    print(f"\\n{len(tests) - len(failures)} passed, {len(failures)} failed")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
