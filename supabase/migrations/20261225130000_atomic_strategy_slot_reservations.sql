@@ -251,6 +251,43 @@ BEGIN
 END;
 $function$;
 
+
+-- Users may read their own strategy rows, but the account binding and
+-- reservation fields are control-plane state. Only the SECURITY DEFINER RPC
+-- or service-role operations may create/change them.
+CREATE OR REPLACE FUNCTION public.protect_user_strategy_reservation_fields()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = public, pg_temp
+AS $function$
+BEGIN
+  IF current_user IN ('anon', 'authenticated') THEN
+    IF TG_OP = 'INSERT' THEN
+      IF NEW.mt5_account_id IS NOT NULL
+         OR NEW.start_reservation_token IS NOT NULL
+         OR NEW.start_reservation_consumed_at IS NOT NULL THEN
+        RAISE EXCEPTION 'Strategy account binding and reservation fields are server-managed';
+      END IF;
+    ELSIF TG_OP = 'UPDATE' THEN
+      IF NEW.mt5_account_id IS DISTINCT FROM OLD.mt5_account_id
+         OR NEW.start_reservation_token IS DISTINCT FROM OLD.start_reservation_token
+         OR NEW.start_reservation_consumed_at IS DISTINCT FROM OLD.start_reservation_consumed_at THEN
+        RAISE EXCEPTION 'Strategy account binding and reservation fields are server-managed';
+      END IF;
+    END IF;
+  END IF;
+  RETURN NEW;
+END;
+$function$;
+
+DROP TRIGGER IF EXISTS protect_user_strategy_reservation_fields
+  ON public.user_strategies;
+CREATE TRIGGER protect_user_strategy_reservation_fields
+BEFORE INSERT OR UPDATE ON public.user_strategies
+FOR EACH ROW
+EXECUTE FUNCTION public.protect_user_strategy_reservation_fields();
+
 REVOKE ALL ON FUNCTION public.reserve_strategy_slot(uuid, uuid) FROM PUBLIC, anon;
 REVOKE ALL ON FUNCTION public.consume_strategy_start_reservation(uuid, uuid, uuid) FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public.reserve_strategy_slot(uuid, uuid) TO authenticated;
