@@ -332,44 +332,50 @@ def test_pending_order_requires_exact_live_position_and_sufficient_volume():
         assert outcome.status == ExecutionStatus.UNRECONCILED
 
 
-def test_account_execution_guard_serializes_same_account_across_threads(tmp_path):
+def test_account_execution_guard_serializes_same_account_across_threads():
+    import tempfile
     import threading
     import time
     from execution_reconciliation import account_execution_guard
-    entered, first_inside, release_first = [], threading.Event(), threading.Event()
-    def first():
-        with account_execution_guard(str(tmp_path), 12345, "Demo-Server"):
-            entered.append("first")
-            first_inside.set()
-            release_first.wait(2)
-    def second():
-        first_inside.wait(2)
-        with account_execution_guard(str(tmp_path), 12345, "Demo-Server"):
-            entered.append("second")
-    t1, t2 = threading.Thread(target=first), threading.Thread(target=second)
-    t1.start(); t2.start()
-    assert first_inside.wait(2)
-    time.sleep(0.1)
-    assert entered == ["first"]
-    release_first.set()
-    t1.join(3); t2.join(3)
-    assert not t1.is_alive() and not t2.is_alive()
-    assert entered == ["first", "second"]
+    with tempfile.TemporaryDirectory() as lock_root:
+        entered, first_inside, release_first = [], threading.Event(), threading.Event()
+        def first():
+            with account_execution_guard(lock_root, 12345, "Demo-Server"):
+                entered.append("first")
+                first_inside.set()
+                release_first.wait(2)
+        def second():
+            first_inside.wait(2)
+            with account_execution_guard(lock_root, 12345, "Demo-Server"):
+                entered.append("second")
+        t1, t2 = threading.Thread(target=first), threading.Thread(target=second)
+        t1.start(); t2.start()
+        assert first_inside.wait(2)
+        time.sleep(0.1)
+        assert entered == ["first"]
+        release_first.set()
+        t1.join(3); t2.join(3)
+        assert not t1.is_alive() and not t2.is_alive()
+        assert entered == ["first", "second"]
 
 
-def test_account_execution_guard_is_reentrant_for_same_thread(tmp_path):
+def test_account_execution_guard_is_reentrant_for_same_thread():
+    import tempfile
     from execution_reconciliation import account_execution_guard
-    with account_execution_guard(str(tmp_path), 12345, "Demo-Server"):
-        with account_execution_guard(str(tmp_path), 12345, "Demo-Server"):
-            pass
+    with tempfile.TemporaryDirectory() as lock_root:
+        with account_execution_guard(lock_root, 12345, "Demo-Server"):
+            with account_execution_guard(lock_root, 12345, "Demo-Server"):
+                pass
 
 
-def test_account_execution_guard_fails_closed_without_identity(tmp_path):
+def test_account_execution_guard_fails_closed_without_identity():
+    import tempfile
     import pytest
     from execution_reconciliation import account_execution_guard
-    with pytest.raises(RuntimeError):
-        with account_execution_guard(str(tmp_path), None, "Demo-Server"):
-            pass
+    with tempfile.TemporaryDirectory() as lock_root:
+        with pytest.raises(RuntimeError):
+            with account_execution_guard(lock_root, None, "Demo-Server"):
+                pass
 
 
 def _account_lock_process_worker(lock_root, entered, release, label, hold):
@@ -381,38 +387,40 @@ def _account_lock_process_worker(lock_root, entered, release, label, hold):
                 raise RuntimeError("test release event timed out")
 
 
-def test_account_execution_guard_serializes_separate_processes(tmp_path):
+def test_account_execution_guard_serializes_separate_processes():
     import multiprocessing
     import queue
+    import tempfile
     import time
 
-    ctx = multiprocessing.get_context("spawn")
-    entered = ctx.Queue()
-    release_first = ctx.Event()
-    first = ctx.Process(
-        target=_account_lock_process_worker,
-        args=(str(tmp_path), entered, release_first, "first", True),
-    )
-    second = ctx.Process(
-        target=_account_lock_process_worker,
-        args=(str(tmp_path), entered, release_first, "second", False),
-    )
-    first.start()
-    assert entered.get(timeout=5) == "first"
-    second.start()
-    time.sleep(0.25)
-    try:
-        assert entered.get_nowait() is None
-    except queue.Empty:
-        pass
-    else:
-        raise AssertionError("second process entered while first process held account lock")
-    release_first.set()
-    assert entered.get(timeout=5) == "second"
-    first.join(5)
-    second.join(5)
-    assert first.exitcode == 0
-    assert second.exitcode == 0
+    with tempfile.TemporaryDirectory() as lock_root:
+        ctx = multiprocessing.get_context("spawn")
+        entered = ctx.Queue()
+        release_first = ctx.Event()
+        first = ctx.Process(
+            target=_account_lock_process_worker,
+            args=(lock_root, entered, release_first, "first", True),
+        )
+        second = ctx.Process(
+            target=_account_lock_process_worker,
+            args=(lock_root, entered, release_first, "second", False),
+        )
+        first.start()
+        assert entered.get(timeout=5) == "first"
+        second.start()
+        time.sleep(0.25)
+        try:
+            assert entered.get_nowait() is None
+        except queue.Empty:
+            pass
+        else:
+            raise AssertionError("second process entered while first process held account lock")
+        release_first.set()
+        assert entered.get(timeout=5) == "second"
+        first.join(5)
+        second.join(5)
+        assert first.exitcode == 0
+        assert second.exitcode == 0
 
 
 class FakeCloseMT5:
