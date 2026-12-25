@@ -9522,16 +9522,9 @@ def execute_aox_layer(symbol: str, direction: str, entry_price: float,
             account_equity=account_equity, pattern_health=_cc_pattern_health,
         )
 
-        # PORTFOLIO GATE FIX: AOX previously bypassed SymbolCorrelationTracker,
-        # MAX_CONCURRENT_TRADES, and the 25% total-portfolio-risk cap entirely
-        # -- all three only ever checked in the shared setup pipeline
-        # (Shaakuni/EMA scalp). Same architectural gap as the ban/unban and
-        # sizing fixes; see portfolio_risk_gates_allow's docstring.
-        _gate_ok, _gate_reason = portfolio_risk_gates_allow(symbol, _final_risk_pct, direction)
-        if not _gate_ok:
-            logger.info(f"[AOX {layer_name}] {symbol}: blocked by {_gate_reason}")
-            return 0
-
+        # Account-wide risk is checked again after broker-normalised volume
+        # is known below. A pre-sizing percentage is not a reliable measure
+        # of actual committed risk (especially for fractional AOX layers).
         risk_amount = account_equity * (_final_risk_pct / 100.0) * risk_fraction
         sl_dist     = abs(entry_price - sl)
         if sl_dist <= 0: return 0
@@ -9577,6 +9570,25 @@ def execute_aox_layer(symbol: str, direction: str, entry_price: float,
 
         order_type = mt5.ORDER_TYPE_BUY if direction == 'BUY' else mt5.ORDER_TYPE_SELL
         price      = tick.ask if direction == 'BUY' else tick.bid
+
+        try:
+            _aox_projected_loss = mt5.order_calc_profit(
+                order_type, symbol, float(lot_size), float(price), float(sl)
+            )
+            _aox_projected_loss = abs(float(_aox_projected_loss))
+            if not math.isfinite(_aox_projected_loss) or _aox_projected_loss <= 0:
+                raise ValueError("invalid projected loss")
+            _aox_actual_risk_pct = _aox_projected_loss / float(account_equity) * 100.0
+        except Exception as exc:
+            logger.error(f"[AOX {layer_name}] {symbol}: cannot verify final layer risk: {exc}")
+            return 0
+
+        _gate_ok, _gate_reason = portfolio_risk_gates_allow(
+            symbol, _aox_actual_risk_pct, direction
+        )
+        if not _gate_ok:
+            logger.info(f"[AOX {layer_name}] {symbol}: blocked by {_gate_reason}")
+            return 0
 
         request = {
             "action": mt5.TRADE_ACTION_DEAL, "symbol": symbol,
