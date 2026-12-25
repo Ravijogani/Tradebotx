@@ -197,20 +197,11 @@ serve(async (req) => {
     
     // Also check if trigger returned success: false
     if (triggerResult && triggerResult.success === false) {
-      console.error('Trigger bot returned failure:', triggerResult);
-      await serviceClient
-        .from('user_strategies')
-        .update({
-          is_running: false,
-          status: 'stopped',
-          bot_pid: null,
-          start_reservation_token: null,
-          start_reservation_consumed_at: null,
-          stopped_at: new Date().toISOString(),
-        })
-        .eq('id', userStrategy.id)
-        .eq('user_id', user.id);
-      throw new Error(triggerResult.error || 'Bot manager rejected the start request');
+      console.error('Trigger bot returned an ambiguous failure after reservation:', triggerResult);
+      // Preserve the transitional state. The one-time token may already have
+      // been consumed and the worker may have received the command; only a
+      // heartbeat or explicit operator reconciliation can safely resolve it.
+      throw new Error(triggerResult.error || 'Bot start outcome is uncertain; wait for worker reconciliation before retrying.');
     }
 
     console.log(`Bot start command sent successfully:`, triggerResult);
