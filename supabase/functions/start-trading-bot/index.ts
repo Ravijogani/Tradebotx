@@ -87,47 +87,20 @@ serve(async (req) => {
       throw new Error('This strategy is already running');
     }
 
-    // Prevent duplicate start requests for the same strategy. The plan
-    // counter excludes the selected strategy, so this per-strategy guard is
-    // required to stop double-clicks/retries creating duplicate processes.
-    const { data: existingState, error: existingStateError } = await supabaseClient
-      .from('user_strategies')
-      .select('id, status, is_running, started_at')
-      .eq('user_id', user.id)
-      .eq('strategy_id', strategyId)
-      .maybeSingle();
-
-    if (existingStateError) throw existingStateError;
-    if (existingState?.is_running || ['running', 'stopping'].includes(existingState?.status || '')) {
-      throw new Error('This strategy is already running or stopping. Wait for the current state to reconcile.');
+    // Reserve the plan slot atomically in Postgres. The database reads the
+    // current plan and serializes all starts for this user, so two concurrent
+    // requests for different strategies cannot both consume the last slot.
+    const { data: userStrategy, error: reservationError } = await supabaseClient.rpc(
+      'reserve_strategy_slot',
+      { p_strategy_id: strategyId }
+    );
+    if (reservationError) {
+      console.error('Atomic strategy slot reservation failed:', reservationError);
+      throw new Error(reservationError.message || 'Could not reserve a strategy slot');
     }
-    if (
-      existingState?.status === 'starting' &&
-      existingState.started_at &&
-      new Date(existingState.started_at).getTime() > Date.now() - 120000
-    ) {
-      throw new Error('This strategy is already starting. Wait for the startup check before retrying.');
+    if (!userStrategy?.id || !userStrategy?.reservation_token) {
+      throw new Error('Strategy reservation did not return a valid one-time start token');
     }
-
-    // Create or update user_strategy record - set status to 'starting', NOT is_running=true
-    // Bot will confirm when it actually starts and gets a PID
-    const { data: userStrategy, error: userStrategyError } = await supabaseClient
-      .from('user_strategies')
-      .upsert({
-        user_id: user.id,
-        strategy_id: strategyId,
-        is_running: false, // Don't set to true until bot confirms it started
-        status: 'starting', // Indicates bot start command was sent
-        started_at: new Date().toISOString(),
-        stopped_at: null,
-        bot_pid: null, // Will be set by bot when it starts
-      }, {
-        onConflict: 'user_id,strategy_id'
-      })
-      .select()
-      .single();
-
-    if (userStrategyError) throw userStrategyError;
 
     console.log(`User strategy record created/updated: ${userStrategy.id}`);
 
