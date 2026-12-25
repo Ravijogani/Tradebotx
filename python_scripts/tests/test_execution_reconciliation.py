@@ -411,6 +411,24 @@ def test_hybrid_close_sync_waits_for_broker_absence_and_aggregates_close_deals()
     assert "sum(float(getattr(item, \"profit\"" in body
 
 
+def test_hybrid_managed_full_exits_route_through_safe_close_helper():
+    source = (ROOT / "hybrid_trading_bot_multiuser.py").read_text(encoding="utf-8")
+    helper_start = source.index("def close_position_safely(")
+    helper_end = source.find("\ndef ", helper_start + 10)
+    helper = source[helper_start: helper_end if helper_end >= 0 else len(source)]
+    assert "reconcile_close_order_result(" in helper
+    assert "write_execution_latch(" in helper
+    assert "@serialized_account_execution" in source[max(0, helper_start - 50):helper_start]
+
+    manage_start = source.index("def manage_all_positions():")
+    manage_end = source.find("\ndef ", manage_start + 10)
+    manage = source[manage_start: manage_end if manage_end >= 0 else len(source)]
+    assert "close_position_safely(pos, \"ExitEng_Exit\")" in manage
+    assert "close_position_safely(pos, \"DecEngV2_Exit\")" in manage
+    assert "close_position_safely(_pos, \"SpikeGuard_Exit\")" in manage
+    assert "mt5.order_send(" not in manage
+
+
 def _account_lock_process_worker(lock_root, entered, release, attempted, label, hold):
     from execution_reconciliation import account_execution_guard
     attempted.set()
