@@ -1646,40 +1646,94 @@ class SupabaseTradeDB:
             logger.info(" History is up to date")
 
     def restore_state_from_db(self, open_positions_dict: Dict):
-        """Stateless Restoration: Pulls management flags from Supabase metadata"""
-        logger.info(" [DB] Restore state (Retrying if needed)...")
+        """Restore DB metadata only after exact broker position confirmation."""
+        logger.info(" [DB] Restore state (broker-authoritative reconciliation)...")
+        snapshot = read_strategy_exposure_snapshot(mt5, MAGIC_NUMBER)
+        recovery_halt = False
+        if not snapshot.ok:
+            recovery_halt = True
+            reason = snapshot.reason
+            logger.critical(f"[RECOVERY HALT] {reason}; DB state will not be trusted")
+        elif snapshot.pending_orders:
+            recovery_halt = True
+            reason = f"{len(snapshot.pending_orders)} strategy-owned pending order(s) require startup reconciliation"
+            logger.critical(f"[RECOVERY HALT] {reason}; new entries disabled")
+        else:
+            reason = ""
+
+        live_by_ticket = {int(pos.ticket): pos for pos in snapshot.positions} if snapshot.ok else {}
+        if snapshot.ok:
+            for live in snapshot.positions:
+                if not live.sl or float(live.sl) <= 0:
+                    recovery_halt = True
+                    reason = f"strategy position {live.ticket} ({live.symbol}) has no broker-side stop loss"
+                    logger.critical(f"[RECOVERY HALT] {reason}")
+
         data = []
         def fetch():
             nonlocal data
             res = supabase.table('trades').select('*').eq('user_id', USER_ID).eq('status', 'open').execute()
             data = res.data if res.data else []
-        
-        if self._retry_operation("Restore State", fetch):
+
+        db_loaded = self._retry_operation("Restore State", fetch)
+        if not db_loaded:
+            recovery_halt = True
+            reason = "open-trade metadata could not be loaded from Supabase"
+            logger.critical(f"[RECOVERY HALT] {reason}")
+
+        if db_loaded and snapshot.ok:
             for db_trade in data:
-                ticket = int(db_trade.get('ticket'))
-                meta = db_trade.get('metadata', {})
-                
+                try:
+                    ticket = int(db_trade.get('ticket'))
+                except (TypeError, ValueError):
+                    recovery_halt = True
+                    reason = "open-trade database row has an invalid position ticket"
+                    continue
+                live = live_by_ticket.get(ticket)
+                if live is None:
+                    recovery_halt = True
+                    reason = f"database open trade {ticket} is absent from broker live positions"
+                    logger.critical(f"[RECOVERY HALT] {reason}")
+                    continue
+                db_symbol = db_trade.get('symbol')
+                if db_symbol and db_symbol != live.symbol:
+                    recovery_halt = True
+                    reason = f"database/broker symbol mismatch for position {ticket}"
+                    logger.critical(f"[RECOVERY HALT] {reason}")
+                    continue
+                db_side = str(db_trade.get('trade_type') or "").upper()
+                live_side = "BUY" if live.type == mt5.POSITION_TYPE_BUY else "SELL"
+                if db_side in ("BUY", "SELL") and db_side != live_side:
+                    recovery_halt = True
+                    reason = f"database/broker side mismatch for position {ticket}"
+                    logger.critical(f"[RECOVERY HALT] {reason}")
+                    continue
+
+                meta = db_trade.get('metadata', {}) or {}
                 params = {
                     'atr': meta.get('atr', 0.0010),
-                    'tp1': meta.get('take_profit', 0.0),
-                    'sl': meta.get('stop_loss', 0.0),
-                    'entry_price': float(db_trade.get('entry_price', 0)),
-                    'regime': meta.get('market_regime', 'TRENDING')
+                    'tp1': float(live.tp or meta.get('take_profit', 0.0) or 0.0),
+                    'sl': float(live.sl or meta.get('stop_loss', 0.0) or 0.0),
+                    'initial_sl': float(meta.get('initial_sl', meta.get('stop_loss', live.sl or 0.0)) or 0.0),
+                    'entry_price': float(live.price_open),
+                    'regime': meta.get('market_regime', 'TRENDING'),
                 }
-                
                 open_positions_dict[ticket] = {'params': params}
-                
-                # RESTORE MANAGEMENT FLAGS
                 if meta.get('be_moved'):
                     state.be_moved.add(ticket)
-                
                 if meta.get('partial_tp_executed'):
                     state.partial_closed.add(ticket)
-                
                 if meta.get('trailing_active'):
                     state.trailing_active.add(ticket)
+                logger.info(f" [RESTORED] Broker-confirmed ticket #{ticket} | BE: {meta.get('be_moved')} | Partial: {meta.get('partial_tp_executed')}")
 
-                logger.info(f" [RESTORED] Ticket #{ticket} | BE: {meta.get('be_moved')} | Partial: {meta.get('partial_tp_executed')}")
+        if recovery_halt:
+            state.execution_uncertain = True
+            if not write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER,
+                                         "STARTUP_RECOVERY", reason or "startup recovery unresolved"):
+                raise SystemExit("Hybrid startup recovery latch persistence failed")
+        else:
+            logger.info(f"[RECOVERY] Broker confirms {len(live_by_ticket)} strategy-owned live position(s)")
 
         # RESTORE ACTIVE SYMBOL BANS from bot_commands table
         # Any symbol banned for 24h before a restart stays banned until its expiry.
