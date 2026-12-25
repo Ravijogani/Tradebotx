@@ -30,7 +30,7 @@ import google.generativeai as genai
 import market_intelligence as mi
 import bot_control
 import risk_limits
-from execution_reconciliation import (ExecutionStatus, classify_market_order_result, reconcile_market_order_position, read_execution_latch, write_execution_latch, serialized_account_execution, read_strategy_exposure_snapshot, reconcile_close_order_result)
+from execution_reconciliation import (ExecutionStatus, classify_market_order_result, reconcile_market_order_position, read_execution_latch, write_execution_latch, serialized_account_execution, read_strategy_exposure_snapshot, reconcile_close_order_result, reconcile_position_protection)
 import structure_tools as st
 import decision_journal as dj
 from datetime import datetime, timezone, timedelta
@@ -4152,34 +4152,53 @@ def initialize_mt5() -> bool:
         return False
 
 
+@serialized_account_execution
 def modify_position_sl(position, new_sl: float) -> bool:
-    """Modify position stop loss"""
+    """Modify SL only after exact broker-side protection verification."""
+    ticket, symbol = int(position.ticket), str(position.symbol)
     try:
-        # Get symbol info for digits
-        symbol_info = mt5.symbol_info(position.symbol)
-        if not symbol_info:
-             logger.error(f"Cannot get symbol info for {position.symbol}")
-             return False
-             
-        digits = symbol_info.digits
-        rounded_sl = round(new_sl, digits)
-        
-        request = {
-            "action": mt5.TRADE_ACTION_SLTP,
-            "symbol": position.symbol,
-            "position": position.ticket,
-            "sl": rounded_sl,
-            "tp": position.tp,
-        }
-        
-        result = mt5.order_send(request)
-        
-        if result and result.retcode == mt5.TRADE_RETCODE_DONE:
-            return True
-        else:
-            logger.error(f"[ERROR] Failed to modify SL: {result.comment if result else 'No result'} ({result.retcode if result else '?'})")
+        positions = mt5.positions_get(ticket=ticket)
+        if positions is None or len(positions) != 1:
+            reason = "live position unavailable or ambiguous before SL modification"
+            state.execution_uncertain = True
+            if not write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, symbol, reason):
+                raise SystemExit("Intraday SL preflight latch persistence failed")
+            logger.critical(f"[PROTECTION HALT] {symbol} #{ticket}: {reason}; new entries halted")
             return False
-            
+        live = positions[0]
+        if getattr(live, "magic", None) != MAGIC_NUMBER or live.symbol != symbol:
+            logger.error(f"[PROTECTION] Refusing SL modification for mismatched position {ticket}")
+            return False
+        symbol_info = mt5.symbol_info(symbol)
+        if not symbol_info:
+            logger.error(f"Cannot get symbol info for {symbol}")
+            return False
+        rounded_sl = round(float(new_sl), symbol_info.digits)
+        previous_sl, previous_tp = float(live.sl or 0.0), float(live.tp or 0.0)
+        request = {
+            "action": mt5.TRADE_ACTION_SLTP, "symbol": symbol,
+            "position": ticket, "sl": rounded_sl, "tp": previous_tp,
+        }
+        result = mt5.order_send(request)
+        outcome = reconcile_position_protection(
+            mt5, result, ticket, symbol, MAGIC_NUMBER,
+            rounded_sl, previous_tp, previous_sl, previous_tp,
+        )
+        if outcome.status == ExecutionStatus.FILLED:
+            return True
+        if outcome.status in (ExecutionStatus.REJECTED, ExecutionStatus.NOT_APPLIED):
+            logger.warning(f"[PROTECTION] SL update not applied for {symbol} #{ticket}: {outcome.reason}")
+            return False
+        state.execution_uncertain = True
+        if not write_execution_latch(
+            DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, symbol,
+            f"intraday SL protection unresolved: {outcome.reason}",
+        ):
+            raise SystemExit("Intraday SL uncertainty latch persistence failed")
+        logger.critical(f"[PROTECTION HALT] {symbol} #{ticket}: {outcome.reason}; new entries halted")
+        return False
+    except SystemExit:
+        raise
     except Exception as e:
         logger.error(f"[ERROR] Exception modifying SL: {e}")
         return False
