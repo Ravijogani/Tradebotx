@@ -298,10 +298,15 @@ def reconcile_close_order_result(
         )
 
     deal = deals[0]
+    close_entries = {
+        getattr(mt5_module, "DEAL_ENTRY_OUT", 1),
+        getattr(mt5_module, "DEAL_ENTRY_OUT_BY", 3),
+    }
     if (
         _positive_int(getattr(deal, "position_id", None)) != ticket
         or getattr(deal, "symbol", None) != expected_symbol
         or getattr(deal, "magic", None) != expected_magic
+        or getattr(deal, "entry", None) not in close_entries
     ):
         return ExecutionOutcome(
             ExecutionStatus.UNRECONCILED, position_ticket=ticket, deal_ticket=deal_ticket,
