@@ -1,6 +1,6 @@
 import pathlib as _pl
 _SCRIPTS = _pl.Path(__file__).resolve().parent.parent  # python_scripts/
-import sys, time
+import sys, time, os
 sys.path.insert(0, str(_SCRIPTS))
 import bot_control as bc
 
@@ -128,6 +128,39 @@ class CountingSupabase(FakeSupabase):
 sb = CountingSupabase({'platform_settings': [], 'user_strategies': [{'is_running': True}]})
 for _ in range(5): bc.check_remote_stop(sb, 'u1', 's1')
 check("platform_settings read is cached across loops (1 fetch, not 5)", sb.calls == 1)
+
+# --- exact MT5 vault-account binding ---
+reset_cache()
+_previous_account_id = os.environ.get('MT5_ACCOUNT_ID')
+os.environ['MT5_ACCOUNT_ID'] = 'account-selected-at-start'
+sb = FakeSupabase({
+    'platform_settings': [],
+    'user_strategies': [{
+        'is_running': True,
+        'status': 'running',
+        'mt5_account_id': 'different-account',
+    }],
+})
+sig = bc.check_remote_stop(sb, 'u1', 's1')
+check("worker bound to different vault account -> immediate StopSignal",
+      sig is not None and sig.reason == 'account_binding_mismatch')
+
+reset_cache()
+sb = FakeSupabase({
+    'platform_settings': [],
+    'user_strategies': [{
+        'is_running': True,
+        'status': 'running',
+        'mt5_account_id': 'account-selected-at-start',
+    }],
+})
+check("worker and persisted MT5 account IDs match -> no stop",
+      bc.check_remote_stop(sb, 'u1', 's1') is None)
+
+if _previous_account_id is None:
+    os.environ.pop('MT5_ACCOUNT_ID', None)
+else:
+    os.environ['MT5_ACCOUNT_ID'] = _previous_account_id
 
 print(f"\n{passed} passed, {failed} failed")
 sys.exit(1 if failed else 0)
