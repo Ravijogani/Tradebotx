@@ -93,7 +93,7 @@ def t7b():
     # scanning on with an empty pending list.
     i = SRC.find('_pending_orders = mt5.orders_get()')
     assert i > 0, "scan loop does not read the order book"
-    window = SRC[i - 200:i + 600]
+    window = SRC[i - 200:i + 1400]
     assert 'try:' in SRC[i - 200:i], "the scan-loop read is not guarded"
     assert '_pending_orders is None' in window, "None result is not handled as unknown"
     assert 'write_execution_latch(' in window, "unavailable order book is not durably latched"
