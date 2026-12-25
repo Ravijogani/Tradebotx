@@ -3551,16 +3551,6 @@ def place_intraday_trade(signal: Dict, account_equity: float):
                 )
                 return False
 
-        _account_gate_ok, _account_gate_reason = risk_limits.check_account_exposure(
-            mt5, symbol, direction, actual_risk_percent,
-            config.MAX_CONCURRENT_TRADES,
-            risk_limits.PLATFORM_MAX_DAILY_LOSS_PERCENT,
-            account_equity=account_equity,
-        )
-        if not _account_gate_ok:
-            logger.warning(f"[INTRADAY ACCOUNT RISK VETO] {symbol}: {_account_gate_reason}")
-            return False
-
         # MT5 preflight catches invalid volume, stops, filling mode and
         # insufficient margin before submission. A successful check is not a
         # fill guarantee; order_send remains authoritative.
