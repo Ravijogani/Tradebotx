@@ -38,6 +38,21 @@ class IntradayCloseSyncSafetyTests(unittest.TestCase):
         self.assertLess(persist, remove)
         self.assertIn("state.position_open_times.pop(ticket, None)", self.body)
 
+    def test_database_close_failure_preserves_state_for_retry(self):
+        self.assertIn("def update_trade_close(", SOURCE)
+        db_start = SOURCE.index("def update_trade_close(")
+        db_end = SOURCE.index("\n    def send_heartbeat", db_start)
+        db_body = SOURCE[db_start:db_end]
+        self.assertIn("return True", db_body)
+        self.assertIn("return False", db_body)
+        self.assertIn("if not db_manager.update_trade_close(", self.body)
+        self.assertIn("retaining state", self.body)
+
+    def test_optional_analytics_run_after_state_is_cleared(self):
+        remove = self.body.index("state.open_positions.pop(ticket, None)")
+        analytics = self.body.index("edge_engine.update_mode(")
+        self.assertLess(remove, analytics)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
