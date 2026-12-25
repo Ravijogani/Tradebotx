@@ -390,6 +390,16 @@ def test_intraday_and_swing_full_close_paths_use_broker_reconciliation():
         assert "@serialized_account_execution" in source[max(0, start - 50):start], filename
 
 
+def test_hybrid_partial_close_uses_broker_reconciliation_and_latch():
+    source = (ROOT / "hybrid_trading_bot_multiuser.py").read_text(encoding="utf-8")
+    start = source.index("def close_partial_position(")
+    next_def = source.find("\ndef ", start + 10)
+    body = source[start: next_def if next_def >= 0 else len(source)]
+    assert "reconcile_close_order_result(" in body
+    assert "write_execution_latch(" in body
+    assert "@serialized_account_execution" in source[max(0, start - 50):start]
+
+
 def _account_lock_process_worker(lock_root, entered, release, attempted, label, hold):
     from execution_reconciliation import account_execution_guard
     attempted.set()
