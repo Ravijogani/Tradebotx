@@ -154,6 +154,7 @@ def test_mt5_account_mutations_are_atomic_and_server_owned():
     assert "current_user IN ('anon', 'authenticated')" in ACCOUNT_MUTATIONS
     assert "NEW.mt5_password IS DISTINCT FROM OLD.mt5_password" in ACCOUNT_MUTATIONS
     assert "BEFORE INSERT OR UPDATE OR DELETE ON public.user_mt5_accounts" in ACCOUNT_MUTATIONS
+    assert "RETURN OLD;" in ACCOUNT_MUTATIONS
 
 
 def test_account_mutations_refuse_to_deactivate_or_delete_live_strategy_accounts():
