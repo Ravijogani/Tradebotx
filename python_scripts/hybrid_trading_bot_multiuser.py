@@ -423,112 +423,17 @@ class CapitalController:
 
 def portfolio_risk_gates_allow(symbol: str, this_trade_risk_pct: float,
                                direction: str = None) -> Tuple[bool, str]:
-    """Apply conservative account-wide exposure gates before any new entry.
-
-    MT5 account positions and pending orders are shared by all strategy
-    workers. A worker-local state dictionary or strategy-magic filter is not
-    an account risk view. If either broker snapshot is unavailable, the gate
-    fails closed rather than interpreting an unknown book as empty.
-    """
+    """Apply the shared broker-derived account-wide risk gate."""
     corr_allowed, corr_reason = correlation_tracker.should_allow_trade(symbol)
     if not corr_allowed:
         return False, f"correlation ({corr_reason})"
-
-    try:
-        _account_positions = mt5.positions_get()
-        if _account_positions is None:
-            return False, "account position snapshot unavailable; refusing new exposure"
-        _account_orders = mt5.orders_get()
-        if _account_orders is None:
-            return False, "account pending-order snapshot unavailable; refusing new exposure"
-        _account_positions = list(_account_positions)
-        _account_orders = list(_account_orders)
-    except Exception as exc:
-        logger.error(f"[GATE] Account exposure snapshot failed for {symbol}: {type(exc).__name__}: {exc}")
-        return False, "account exposure snapshot failed; refusing new exposure"
-
-    # Currency concentration is account-wide, not just this worker's magic.
-    # Pending orders are included when MT5 exposes a recognised direction.
-    if direction:
-        try:
-            _currency_book = []
-            _buy_position_type = getattr(mt5, 'POSITION_TYPE_BUY', None)
-            _sell_position_type = getattr(mt5, 'POSITION_TYPE_SELL', None)
-            for _position in _account_positions:
-                _position_type = getattr(_position, 'type', None)
-                if _position_type == _buy_position_type:
-                    _position_direction = 'BUY'
-                elif _position_type == _sell_position_type:
-                    _position_direction = 'SELL'
-                else:
-                    return False, "unknown account position direction; refusing new exposure"
-                _position_symbol = getattr(_position, 'symbol', None)
-                if not _position_symbol:
-                    return False, "account position symbol unavailable; refusing new exposure"
-                _currency_book.append({
-                    'symbol': _position_symbol, 'direction': _position_direction,
-                })
-
-            _buy_order_types = {
-                getattr(mt5, name) for name in (
-                    'ORDER_TYPE_BUY_LIMIT', 'ORDER_TYPE_BUY_STOP',
-                    'ORDER_TYPE_BUY_STOP_LIMIT',
-                ) if hasattr(mt5, name)
-            }
-            _sell_order_types = {
-                getattr(mt5, name) for name in (
-                    'ORDER_TYPE_SELL_LIMIT', 'ORDER_TYPE_SELL_STOP',
-                    'ORDER_TYPE_SELL_STOP_LIMIT',
-                ) if hasattr(mt5, name)
-            }
-            for _order in _account_orders:
-                _order_type = getattr(_order, 'type', None)
-                _order_symbol = getattr(_order, 'symbol', None)
-                if not _order_symbol:
-                    return False, "pending-order symbol unavailable; refusing new exposure"
-                if _order_type in _buy_order_types:
-                    _currency_book.append({'symbol': _order_symbol, 'direction': 'BUY'})
-                elif _order_type in _sell_order_types:
-                    _currency_book.append({'symbol': _order_symbol, 'direction': 'SELL'})
-                else:
-                    return False, "unknown pending-order direction; refusing new exposure"
-            _cur_ok, _cur_why = risk_limits.check_currency_exposure(
-                symbol, direction, _currency_book
-            )
-            if not _cur_ok:
-                return False, f"currency exposure ({_cur_why})"
-        except Exception as exc:
-            logger.error(f"[GATE] Currency exposure check failed for {symbol}: {type(exc).__name__}: {exc}")
-            return False, "currency exposure could not be verified; refusing new exposure"
-
-    # Count every broker-confirmed account position and pending order. This
-    # prevents independent strategy workers from each consuming a full
-    # per-worker concurrency allowance on the same MT5 account.
-    open_count = len(_account_positions) + len(_account_orders)
-    if open_count >= config.MAX_CONCURRENT_TRADES:
-        return False, (
-            f"account MAX_CONCURRENT_TRADES ({open_count}/"
-            f"{config.MAX_CONCURRENT_TRADES}, positions + pending orders)"
-        )
-
-    # Until every engine persists exact broker-derived risk reservations, use
-    # the existing conservative per-commitment estimate across the full book.
-    # Pending orders count as committed exposure because they can activate
-    # without another strategy scan.
-    try:
-        incoming_risk = float(this_trade_risk_pct)
-        base_risk = float(config.BASE_RISK_PERCENT)
-        if (not math.isfinite(incoming_risk) or incoming_risk <= 0
-                or not math.isfinite(base_risk) or base_risk <= 0):
-            return False, "invalid risk input; refusing new exposure"
-        total_risk_pct = open_count * base_risk + incoming_risk
-        if not math.isfinite(total_risk_pct) or total_risk_pct > 25.0:
-            return False, f"account portfolio risk cap ({total_risk_pct:.1f}% > 25%)"
-    except Exception as exc:
-        logger.error(f"[GATE] Portfolio risk calculation failed: {type(exc).__name__}: {exc}")
-        return False, "account portfolio risk could not be verified; refusing new exposure"
-
-    return True, ""
+    if not direction:
+        return False, "trade direction unavailable; refusing to infer account exposure"
+    return risk_limits.check_account_exposure(
+        mt5, symbol, direction, this_trade_risk_pct,
+        config.MAX_CONCURRENT_TRADES,
+        risk_limits.PLATFORM_MAX_DAILY_LOSS_PERCENT,
+    )
 
 
 class MidTradeContext:
