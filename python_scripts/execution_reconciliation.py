@@ -6,6 +6,7 @@ cannot be joined through its deal's position_id remains UNCERTAIN and must not
 be retried as though no fill occurred.
 """
 from dataclasses import dataclass
+import hashlib
 import json
 import os
 import tempfile
