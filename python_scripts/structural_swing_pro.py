@@ -104,7 +104,7 @@ from supabase import create_client, Client
 import market_intelligence as mi
 import bot_control
 import risk_limits
-from execution_reconciliation import (ExecutionStatus, classify_market_order_result, reconcile_market_order_position, read_execution_latch, write_execution_latch, serialized_account_execution)
+from execution_reconciliation import (ExecutionStatus, classify_market_order_result, reconcile_market_order_position, read_execution_latch, write_execution_latch, serialized_account_execution, read_strategy_exposure_snapshot)
 import decision_journal as dj
 import structure_tools as st
 
@@ -1397,27 +1397,51 @@ def manage_open_positions() -> None:
                 close_position(pos)
 
 
-def recover_existing_positions() -> None:
-    try:
-        positions = mt5.positions_get()
-        if not positions:
-            logger.info("[RECOVERY] No existing positions found")
-            return
-        recovered = 0
-        for pos in positions:
-            if pos.magic != MAGIC_NUMBER:
-                continue
-            direction = "BUY" if pos.type == mt5.POSITION_TYPE_BUY else "SELL"
-            state.open_positions[pos.ticket] = {
-                'symbol': pos.symbol, 'direction': direction, 'entry_price': pos.price_open,
-                'stop_loss': pos.sl, 'take_profit': pos.tp, 'lot_size': pos.volume,
-                'reason': 'RECOVERED',
-            }
-            state.position_open_times[pos.ticket] = datetime.now(timezone.utc)
-            recovered += 1
-        logger.info(f"[RECOVERY] Recovered {recovered} position(s) owned by this strategy")
-    except Exception as e:
-        logger.error(f"[RECOVERY ERROR] {e}")
+def recover_existing_positions() -> bool:
+    """Recover only from a complete broker snapshot; preserve broker open time."""
+    snapshot = read_strategy_exposure_snapshot(mt5, MAGIC_NUMBER)
+    if not snapshot.ok:
+        state.execution_uncertain = True
+        if not write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER,
+                                     "STARTUP_RECOVERY", snapshot.reason):
+            raise SystemExit("Swing startup recovery latch persistence failed")
+        logger.critical(f"[RECOVERY HALT] {snapshot.reason}; new entries disabled")
+        return False
+
+    recovery_halt = False
+    if snapshot.pending_orders:
+        recovery_halt = True
+        state.execution_uncertain = True
+        reason = f"{len(snapshot.pending_orders)} strategy-owned pending order(s) require startup reconciliation"
+        if not write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER,
+                                     "PENDING_ORDERS", reason):
+            raise SystemExit("Swing pending-order recovery latch persistence failed")
+        logger.critical(f"[RECOVERY HALT] {reason}; new entries disabled")
+
+    recovered = 0
+    for pos in snapshot.positions:
+        direction = "BUY" if pos.type == mt5.POSITION_TYPE_BUY else "SELL"
+        opened_at = datetime.fromtimestamp(pos.time, tz=timezone.utc)
+        if not pos.sl or float(pos.sl) <= 0:
+            recovery_halt = True
+            state.execution_uncertain = True
+            reason = f"strategy position {pos.ticket} ({pos.symbol}) has no broker-side stop loss"
+            if not write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER,
+                                         pos.symbol, reason):
+                raise SystemExit("Swing missing-stop recovery latch persistence failed")
+            logger.critical(f"[RECOVERY HALT] {reason}; position remains under management")
+
+        state.open_positions[pos.ticket] = {
+            'symbol': pos.symbol, 'direction': direction,
+            'entry_price': pos.price_open, 'stop_loss': pos.sl,
+            'take_profit': pos.tp, 'lot_size': pos.volume,
+            'reason': 'RECOVERED',
+        }
+        state.position_open_times[pos.ticket] = opened_at
+        recovered += 1
+
+    logger.info(f"[RECOVERY] Broker-confirmed recovery complete: {recovered} position(s)")
+    return not recovery_halt
 
 
 def sync_closed_trades() -> None:
