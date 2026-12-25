@@ -91,6 +91,14 @@ def test_trigger_requires_single_use_start_reservation():
     assert "REVOKE ALL ON FUNCTION public.reserve_strategy_slot(uuid) FROM PUBLIC, anon" in RESERVATION
     assert "GRANT EXECUTE ON FUNCTION public.reserve_strategy_slot(uuid) TO authenticated" in RESERVATION
 
+def test_start_does_not_clear_reservation_on_ambiguous_trigger_failure():
+    assert "preserving the start reservation for reconciliation" in START
+    assert "Bot start outcome is uncertain" in START
+    assert "status: 'stopped'" not in START
+    assert TRIGGER.index("LIGHTSAIL_BOT_MANAGER_URL || !BOT_MANAGER_SECRET") < TRIGGER.index(
+        "consume_strategy_start_reservation"
+    )
+
 
 def main():
     tests = [value for name, value in globals().items()
