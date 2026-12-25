@@ -592,8 +592,16 @@ def check_account_exposure(
                 return f"broker risk calculation failed for {instrument}"
             if not math.isfinite(projected):
                 return f"broker risk calculation invalid for {instrument}"
-            total_existing_risk += max(0.0, -projected)
-            currency_book.append({"symbol": instrument, "direction": side})
+            position_risk_amount = max(0.0, -projected)
+            total_existing_risk += position_risk_amount
+            # Currency concentration is weighted by broker-calculated stop
+            # risk as a percentage of equity, not by raw ticket count. A
+            # 0.01% micro-position must not count like a 1.5% risk position.
+            currency_book.append({
+                "symbol": instrument,
+                "direction": side,
+                "risk": position_risk_amount / equity * 100.0,
+            })
             return None
 
         for position in positions:
@@ -633,7 +641,7 @@ def check_account_exposure(
                 return False, problem
 
         currency_ok, currency_reason = check_currency_exposure(
-            symbol, str(direction).upper(), currency_book
+            symbol, str(direction).upper(), currency_book, risk=incoming
         )
         if not currency_ok:
             return False, currency_reason
