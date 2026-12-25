@@ -162,5 +162,9 @@ if _previous_account_id is None:
 else:
     os.environ['MT5_ACCOUNT_ID'] = _previous_account_id
 
+_bot_control_source = (_SCRIPTS / "bot_control.py").read_text(encoding="utf-8")
+check("startup confirmation update is scoped to the same MT5 account",
+      ".eq('mt5_account_id', expected_account_id)" in _bot_control_source)
+
 print(f"\n{passed} passed, {failed} failed")
 sys.exit(1 if failed else 0)
