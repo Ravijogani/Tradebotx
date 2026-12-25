@@ -509,7 +509,7 @@ def test_close_reconciliation_confirms_broker_partial_fill_and_remaining_volume(
     )
     assert outcome.status == ExecutionStatus.PARTIALLY_FILLED
     assert outcome.filled_volume == 0.05
-    assert outcome.remaining_volume == 0.15
+    assert abs(outcome.remaining_volume - 0.15) < 1e-9
 
 
 def test_close_reconciliation_accepts_confirmed_full_position_exit():
