@@ -524,11 +524,11 @@ class StrategyExposureSnapshot:
 
 
 def read_strategy_exposure_snapshot(mt5_module: Any, expected_magic: int) -> StrategyExposureSnapshot:
-    """Read strategy-owned live positions and pending orders without guessing.
+    """Read strategy-owned positions and pending orders without guessing.
 
-    MT5 returns None when a query fails and an empty collection when it
-    succeeds with no exposure. Treating None as empty could let a restarted
-    bot open duplicate exposure, so either unavailable query fails closed.
+    A failed positions query yields no recoverable positions. If only the
+    pending-order query fails, preserve the successfully read positions so
+    callers can still manage them while the account-wide entry latch is set.
     """
     try:
         positions = mt5_module.positions_get()
@@ -538,38 +538,67 @@ def read_strategy_exposure_snapshot(mt5_module: Any, expected_magic: int) -> Str
         return StrategyExposureSnapshot(False, reason="positions_get returned None; broker state unavailable")
 
     try:
-        orders = mt5_module.orders_get()
+        owned_positions = tuple(p for p in positions if getattr(p, "magic", None) == expected_magic)
     except Exception as exc:
-        return StrategyExposureSnapshot(False, reason=f"orders_get failed ({type(exc).__name__})")
-    if orders is None:
-        return StrategyExposureSnapshot(False, reason="orders_get returned None; pending-order state unavailable")
+        return StrategyExposureSnapshot(False, reason=f"broker positions could not be inspected ({type(exc).__name__})")
+
+    for item in owned_positions:
+        ticket = _positive_int(getattr(item, "ticket", None))
+        symbol = getattr(item, "symbol", None)
+        try:
+            volume = float(getattr(item, "volume", 0.0) or 0.0)
+        except (TypeError, ValueError, OverflowError):
+            volume = 0.0
+        if not ticket or not isinstance(symbol, str) or not symbol.strip():
+            return StrategyExposureSnapshot(False, positions=owned_positions,
+                                            reason="strategy-owned position has invalid ticket or symbol")
+        if not math.isfinite(volume) or volume <= 0:
+            return StrategyExposureSnapshot(False, positions=owned_positions,
+                                            reason=f"strategy-owned position {ticket} has invalid volume")
+
+    seen_positions = set()
+    for item in owned_positions:
+        ticket = int(item.ticket)
+        if ticket in seen_positions:
+            return StrategyExposureSnapshot(False, positions=owned_positions,
+                                            reason=f"duplicate strategy-owned position ticket {ticket}")
+        seen_positions.add(ticket)
 
     try:
-        owned_positions = tuple(p for p in positions if getattr(p, "magic", None) == expected_magic)
+        orders = mt5_module.orders_get()
+    except Exception as exc:
+        return StrategyExposureSnapshot(False, positions=owned_positions,
+                                        reason=f"orders_get failed ({type(exc).__name__})")
+    if orders is None:
+        return StrategyExposureSnapshot(False, positions=owned_positions,
+                                        reason="orders_get returned None; pending-order state unavailable")
+
+    try:
         owned_orders = tuple(o for o in orders if getattr(o, "magic", None) == expected_magic)
     except Exception as exc:
-        return StrategyExposureSnapshot(False, reason=f"broker snapshot could not be inspected ({type(exc).__name__})")
+        return StrategyExposureSnapshot(False, positions=owned_positions,
+                                        reason=f"broker pending orders could not be inspected ({type(exc).__name__})")
 
-    for label, records in (("position", owned_positions), ("pending order", owned_orders)):
-        seen = set()
-        for item in records:
-            ticket = _positive_int(getattr(item, "ticket", None))
-            symbol = getattr(item, "symbol", None)
-            try:
-                volume = float(getattr(item, "volume", 0.0) or 0.0)
-            except (TypeError, ValueError, OverflowError):
-                volume = 0.0
-            if not ticket or not isinstance(symbol, str) or not symbol.strip():
-                return StrategyExposureSnapshot(False, reason=f"strategy-owned {label} has invalid ticket or symbol")
-            if ticket in seen:
-                return StrategyExposureSnapshot(False, reason=f"duplicate strategy-owned {label} ticket {ticket}")
-            seen.add(ticket)
-            if not math.isfinite(volume) or volume <= 0:
-                return StrategyExposureSnapshot(False, reason=f"strategy-owned {label} {ticket} has invalid volume")
+    seen_orders = set()
+    for item in owned_orders:
+        ticket = _positive_int(getattr(item, "ticket", None))
+        symbol = getattr(item, "symbol", None)
+        try:
+            volume = float(getattr(item, "volume", 0.0) or 0.0)
+        except (TypeError, ValueError, OverflowError):
+            volume = 0.0
+        if not ticket or not isinstance(symbol, str) or not symbol.strip():
+            return StrategyExposureSnapshot(False, positions=owned_positions,
+                                            reason="strategy-owned pending order has invalid ticket or symbol")
+        if ticket in seen_orders:
+            return StrategyExposureSnapshot(False, positions=owned_positions,
+                                            reason=f"duplicate strategy-owned pending order ticket {ticket}")
+        seen_orders.add(ticket)
+        if not math.isfinite(volume) or volume <= 0:
+            return StrategyExposureSnapshot(False, positions=owned_positions,
+                                            reason=f"strategy-owned pending order {ticket} has invalid volume")
 
     return StrategyExposureSnapshot(
-        True,
-        positions=owned_positions,
-        pending_orders=owned_orders,
+        True, positions=owned_positions, pending_orders=owned_orders,
         reason="broker positions and pending orders read successfully",
     )
