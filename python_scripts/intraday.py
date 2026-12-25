@@ -3220,6 +3220,7 @@ def validate_trade_risk(signal: Dict, account_equity: float) -> Tuple[bool, str]
             mt5, symbol, signal.get('direction'),
             actual_risk_percent, config.MAX_CONCURRENT_TRADES,
             risk_limits.PLATFORM_MAX_DAILY_LOSS_PERCENT,
+            account_equity=account_equity,
         )
         if not account_ok:
             return False, f"Account-wide exposure gate: {account_reason}"
