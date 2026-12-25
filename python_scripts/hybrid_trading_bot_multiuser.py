@@ -9249,31 +9249,26 @@ def order_delete_compat(ticket, close_if_activated: bool = False) -> bool:
         mt5, order_id, order.symbol, MAGIC_NUMBER, expected_order_volume
     )
     reason = ""
-    if outcome.status == ExecutionStatus.PARTIALLY_FILLED:
-        # A pending order can partially activate while cancellation is in
-        # flight. Cancel and verify any residual order before treating the
-        # resulting position as stable.
+    # Confirm no residual pending volume remains, regardless of whether the
+    # first cancel response claimed success or the opening deal already mapped.
+    try:
+        residual_orders = mt5.orders_get(ticket=order_id)
+    except Exception:
+        residual_orders = None
+    if residual_orders is None:
+        reason = "post-cancel pending-order lookup returned an error"
+    elif residual_orders:
+        mt5.order_send({"action": mt5.TRADE_ACTION_REMOVE, "order": order_id})
         try:
-            residual_orders = mt5.orders_get(ticket=order_id)
+            remaining_orders = mt5.orders_get(ticket=order_id)
         except Exception:
-            residual_orders = None
-        if residual_orders is None:
-            reason = "partial activation residual-order lookup returned an error"
-        elif residual_orders:
-            remove_result = mt5.order_send({
-                "action": mt5.TRADE_ACTION_REMOVE, "order": order_id,
-            })
-            try:
-                remaining_orders = mt5.orders_get(ticket=order_id)
-            except Exception:
-                remaining_orders = None
-            if (not remove_result or getattr(remove_result, "retcode", None) != mt5.TRADE_RETCODE_DONE
-                    or remaining_orders is None or remaining_orders):
-                reason = "partial activation residual order could not be cancelled and verified"
-            else:
-                outcome = reconcile_pending_order_activation(
-                    mt5, order_id, order.symbol, MAGIC_NUMBER, expected_order_volume
-                )
+            remaining_orders = None
+        if remaining_orders is None or remaining_orders:
+            reason = "residual pending order could not be cancelled and verified"
+        else:
+            outcome = reconcile_pending_order_activation(
+                mt5, order_id, order.symbol, MAGIC_NUMBER, expected_order_volume
+            )
 
     if not reason and outcome.status == ExecutionStatus.REJECTED:
         logger.info(f"[CANCEL] Broker history confirms pending order #{order_id} ended without a fill")
