@@ -177,16 +177,13 @@ BEGIN
   IF p_is_active IS TRUE THEN
     UPDATE public.user_mt5_accounts
     SET is_active = true,
-        is_primary = CASE
-          WHEN NOT EXISTS (
-            SELECT 1 FROM public.user_mt5_accounts
-            WHERE user_id = v_user_id
-              AND id <> p_account_id
-              AND is_active IS TRUE
-              AND is_primary IS TRUE
-          ) THEN true
-          ELSE is_primary
-        END
+        is_primary = NOT EXISTS (
+          SELECT 1 FROM public.user_mt5_accounts
+          WHERE user_id = v_user_id
+            AND id <> p_account_id
+            AND is_active IS TRUE
+            AND is_primary IS TRUE
+        )
     WHERE id = p_account_id AND user_id = v_user_id;
     RETURN jsonb_build_object('success', true, 'account_id', p_account_id, 'is_active', true);
   END IF;
