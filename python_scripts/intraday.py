@@ -356,18 +356,20 @@ class SupabaseManager:
         except Exception as e:
             logger.debug(f"[DB] metadata update failed for #{ticket}: {e}")
 
-    def update_trade_close(self, ticket: int, close_price: float, profit: float, status: str) -> None:
-        """Corrected Column Mapping for closing trades"""
+    def update_trade_close(self, ticket: int, close_price: float, profit: float, status: str) -> bool:
+        """Persist a broker-confirmed close; report failure so callers can retry safely."""
         try:
             update_data = {
-                'exit_price': float(close_price), # Corrected from 'close_price'
-                'profit_loss': float(profit),     # Corrected from 'profit'
+                'exit_price': float(close_price),
+                'profit_loss': float(profit),
                 'closed_at': datetime.now(timezone.utc).isoformat(),
-                'status': 'closed'         # Lowercase as required
+                'status': 'closed',
             }
             self.client.table('trades').update(update_data).eq('ticket', int(ticket)).eq('user_id', self.user_id).execute()
+            return True
         except Exception as e:
             logger.error(f"[DB ERROR] Close update failed: {e}")
+            return False
     
     def send_heartbeat(self) -> None:
         """Corrected Heartbeat with valid update logic"""
@@ -4548,37 +4550,50 @@ def update_closed_trades():
                 logger.warning(f"[CLOSE SYNC] Invalid close history for #{ticket} ({exc}); retaining state")
                 continue
 
-            # Persist the confirmed broker outcome before clearing local state.
-            db_manager.update_trade_close(ticket, close_price, profit, "Intraday_Close")
-            state.daily_pnl += profit
+            # Persist first. A failed DB write keeps the position state so
+            # the idempotent close update can be retried on the next cycle.
+            if not db_manager.update_trade_close(ticket, close_price, profit, "Intraday_Close"):
+                logger.error(f"[CLOSE SYNC] Database close update failed for #{ticket}; retaining state")
+                continue
 
-            risk_percent = state.current_risk_percent / 100.0
-            account_info = mt5.account_info()
-            equity = account_info.equity if account_info else 0.0
-            projected_risk_amount = equity * risk_percent
-            if projected_risk_amount > 0:
-                realized_rr = profit / projected_risk_amount
-                if profit > 0:
-                    edge_engine.update_mode("WIN", realized_rr)
-                elif profit < 0:
-                    edge_engine.update_mode("LOSS", 0.0)
-
-            open_time = state.position_open_times.get(ticket)
-            if open_time:
-                close_time = datetime.fromtimestamp(
-                    getattr(last_close, "time", time.time()), tz=timezone.utc
-                )
-                duration_hours = max(0.0, (close_time - open_time).total_seconds() / 3600)
-                state.total_position_duration_hours += duration_hours
-                state.closed_positions_count += 1
-                logger.info(
-                    f"[STATUS] Position {symbol} #{ticket} fully closed | "
-                    f"Duration: {duration_hours:.2f} hours | P/L: ${profit:.2f}"
-                )
-
-            portfolio_manager.remove_exposure(symbol, pos_info.get("risk_pct", 0.0))
+            # Remove the in-memory record immediately after durable persistence.
+            # Optional analytics below must never make the same close count twice.
+            open_time = state.position_open_times.pop(ticket, None)
             state.open_positions.pop(ticket, None)
-            state.position_open_times.pop(ticket, None)
+            state.daily_pnl += profit
+            try:
+                portfolio_manager.remove_exposure(symbol, pos_info.get("risk_pct", 0.0))
+            except Exception as exc:
+                logger.warning(f"[CLOSE SYNC] Exposure cleanup failed for #{ticket}: {type(exc).__name__}")
+
+            if open_time:
+                try:
+                    close_time = datetime.fromtimestamp(
+                        getattr(last_close, "time", time.time()), tz=timezone.utc
+                    )
+                    duration_hours = max(0.0, (close_time - open_time).total_seconds() / 3600)
+                    state.total_position_duration_hours += duration_hours
+                    state.closed_positions_count += 1
+                    logger.info(
+                        f"[STATUS] Position {symbol} #{ticket} fully closed | "
+                        f"Duration: {duration_hours:.2f} hours | P/L: ${profit:.2f}"
+                    )
+                except Exception as exc:
+                    logger.warning(f"[CLOSE SYNC] Duration analytics failed for #{ticket}: {type(exc).__name__}")
+
+            try:
+                risk_percent = state.current_risk_percent / 100.0
+                account_info = mt5.account_info()
+                equity = account_info.equity if account_info else 0.0
+                projected_risk_amount = equity * risk_percent
+                if projected_risk_amount > 0:
+                    realized_rr = profit / projected_risk_amount
+                    if profit > 0:
+                        edge_engine.update_mode("WIN", realized_rr)
+                    elif profit < 0:
+                        edge_engine.update_mode("LOSS", 0.0)
+            except Exception as exc:
+                logger.warning(f"[CLOSE SYNC] Outcome analytics failed for #{ticket}: {type(exc).__name__}")
 
     except Exception as e:
         logger.error(f"Error updating closed trades: {e}")
