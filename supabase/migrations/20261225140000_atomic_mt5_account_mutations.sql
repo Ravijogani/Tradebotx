@@ -293,11 +293,16 @@ SECURITY INVOKER
 SET search_path = public, pg_temp
 AS $function$
 BEGIN
+  IF TG_OP = 'DELETE' THEN
+    IF current_user IN ('anon', 'authenticated') THEN
+      RAISE EXCEPTION 'MT5 vault accounts must be deleted through the secure account endpoint';
+    END IF;
+    RETURN OLD;
+  END IF;
+
   IF current_user IN ('anon', 'authenticated') THEN
     IF TG_OP = 'INSERT' THEN
       RAISE EXCEPTION 'MT5 vault accounts must be created through the secure account endpoint';
-    ELSIF TG_OP = 'DELETE' THEN
-      RAISE EXCEPTION 'MT5 vault accounts must be deleted through the secure account endpoint';
     ELSIF TG_OP = 'UPDATE' THEN
       IF NEW.is_active IS DISTINCT FROM OLD.is_active
          OR NEW.is_primary IS DISTINCT FROM OLD.is_primary
