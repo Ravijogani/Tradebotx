@@ -34,6 +34,23 @@ class HybridAccountWideRiskGateTests(unittest.TestCase):
             BODY.index("risk_limits.check_account_exposure("),
         )
 
+    def test_primary_hybrid_entry_rechecks_correlation_inside_execution_lock(self):
+        node = next(
+            item for item in TREE.body
+            if isinstance(item, ast.FunctionDef) and item.name == "place_ai_trade"
+        )
+        body = ast.get_source_segment(SOURCE, node)
+        self.assertIn("correlation_tracker.should_allow_trade(symbol)", body)
+        self.assertIn("risk_limits.check_account_exposure(", body)
+        self.assertLess(
+            body.index("correlation_tracker.should_allow_trade(symbol)"),
+            body.index("risk_limits.check_account_exposure("),
+        )
+        self.assertTrue(any(
+            getattr(decorator, "id", None) == "serialized_account_execution"
+            for decorator in node.decorator_list
+        ))
+
     def test_aox_gate_uses_final_broker_projected_layer_risk(self):
         node = next(
             item for item in TREE.body
