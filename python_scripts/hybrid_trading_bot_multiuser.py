@@ -1713,7 +1713,7 @@ class SupabaseTradeDB:
                 params = {
                     'atr': meta.get('atr', 0.0010),
                     'tp1': float(live.tp or meta.get('take_profit', 0.0) or 0.0),
-                    'sl': float(live.sl or meta.get('stop_loss', 0.0) or 0.0),
+                    'sl': float(live.sl or 0.0),
                     'initial_sl': float(meta.get('initial_sl', meta.get('stop_loss', live.sl or 0.0)) or 0.0),
                     'entry_price': float(live.price_open),
                     'regime': meta.get('market_regime', 'TRENDING'),
