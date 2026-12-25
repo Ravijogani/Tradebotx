@@ -1275,6 +1275,9 @@ def manage_open_positions() -> None:
     structural target or it doesn't, there's no session-based partial
     exit logic to replicate here."""
     positions = mt5.positions_get()
+    if positions is None:
+        logger.warning("[MANAGE] MT5 positions unavailable; preserving state and retrying")
+        return
     if not positions:
         return
     for pos in positions:
@@ -1283,7 +1286,26 @@ def manage_open_positions() -> None:
         ticket = pos.ticket
         pos_info = state.open_positions.get(ticket)
         if pos_info is None:
-            continue
+            opened_at = datetime.fromtimestamp(pos.time, tz=timezone.utc)
+            pos_info = {
+                'symbol': pos.symbol,
+                'direction': "BUY" if pos.type == mt5.POSITION_TYPE_BUY else "SELL",
+                'entry_price': pos.price_open,
+                'initial_sl': pos.sl if pos.sl else 0.0,
+                'stop_loss': pos.sl,
+                'take_profit': pos.tp,
+                'lot_size': pos.volume,
+                'reason': 'RECOVERED_ASYNC_ACTIVATION',
+            }
+            state.open_positions[ticket] = pos_info
+            state.position_open_times[ticket] = opened_at
+            logger.warning(f"[RECOVERY] Newly visible strategy position {ticket} reconstructed from MT5")
+            if not pos.sl or float(pos.sl) <= 0:
+                state.execution_uncertain = True
+                if not write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER,
+                                             pos.symbol, f"activated position {ticket} has no broker-side stop loss"):
+                    raise SystemExit("Swing asynchronous activation latch persistence failed")
+                logger.critical(f"[RECOVERY HALT] Position {ticket} has no broker-side stop loss")
 
         symbol_name = pos.symbol
         direction = pos_info["direction"]
@@ -1453,7 +1475,15 @@ def sync_closed_trades() -> None:
     against the deal history."""
     if not state.open_positions:
         return
-    live_tickets = {p.ticket for p in (mt5.positions_get() or []) if p.magic == MAGIC_NUMBER}
+    try:
+        live_positions = mt5.positions_get()
+    except Exception as exc:
+        logger.warning(f"[SYNC] MT5 position snapshot failed ({type(exc).__name__}); retaining open state")
+        return
+    if live_positions is None:
+        logger.warning("[SYNC] MT5 positions unavailable; retaining open state")
+        return
+    live_tickets = {p.ticket for p in live_positions if p.magic == MAGIC_NUMBER}
     closed_tickets = [t for t in list(state.open_positions.keys()) if t not in live_tickets]
     for ticket in closed_tickets:
         try:
