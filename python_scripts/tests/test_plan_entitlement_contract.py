@@ -85,7 +85,9 @@ def test_trigger_requires_single_use_start_reservation():
     assert "consume_strategy_start_reservation" in TRIGGER
     assert "reservationConsumed !== true" in TRIGGER
     assert "start_reservation_token" in RESERVATION
+    assert "start_reservation_consumed_at" in RESERVATION
     assert "start_reservation_token = p_reservation_token" in RESERVATION
+    assert "already dispatched" in RESERVATION
     assert "REVOKE ALL ON FUNCTION public.reserve_strategy_slot(uuid) FROM PUBLIC, anon" in RESERVATION
     assert "GRANT EXECUTE ON FUNCTION public.reserve_strategy_slot(uuid) TO authenticated" in RESERVATION
 
