@@ -213,6 +213,7 @@ serve(async (req) => {
           is_running: false,
           status: 'stopped',
           bot_pid: null,
+          start_reservation_token: null,
           stopped_at: new Date().toISOString(),
         })
         .eq('id', userStrategy.id)
