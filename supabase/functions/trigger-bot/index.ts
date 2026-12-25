@@ -131,6 +131,15 @@ serve(async (req) => {
       };
     }
 
+    // Resolve worker transport before consuming the reservation. A missing
+    // URL/secret is a known pre-dispatch failure and should leave the token
+    // available for a safe retry rather than marking the start uncertain.
+    const LIGHTSAIL_BOT_MANAGER_URL = Deno.env.get('LIGHTSAIL_BOT_MANAGER_URL');
+    const BOT_MANAGER_SECRET = Deno.env.get('BOT_MANAGER_SECRET');
+    if (action === 'start' && (!LIGHTSAIL_BOT_MANAGER_URL || !BOT_MANAGER_SECRET)) {
+      throw new Error('Secure bot-manager HTTP connection is not configured. Start was not dispatched.');
+    }
+
     // A start command must consume the one-time reservation created by
     // reserve_strategy_slot(). This blocks direct trigger-bot calls and
     // duplicate retries from launching a second worker for the same slot.
@@ -152,9 +161,6 @@ serve(async (req) => {
     }
 
     // Send command to AWS Lightsail bot manager
-    const LIGHTSAIL_BOT_MANAGER_URL = Deno.env.get('LIGHTSAIL_BOT_MANAGER_URL');
-    const BOT_MANAGER_SECRET = Deno.env.get('BOT_MANAGER_SECRET');
-    
     if (LIGHTSAIL_BOT_MANAGER_URL) {
       try {
         console.log(`Attempting HTTP to ${LIGHTSAIL_BOT_MANAGER_URL}/bot/${action}`);
