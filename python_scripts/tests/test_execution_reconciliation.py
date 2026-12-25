@@ -370,12 +370,13 @@ def test_account_execution_guard_is_reentrant_for_same_thread():
 
 def test_account_execution_guard_fails_closed_without_identity():
     import tempfile
-    import pytest
     from execution_reconciliation import account_execution_guard
     with tempfile.TemporaryDirectory() as lock_root:
-        with pytest.raises(RuntimeError):
+        try:
             with account_execution_guard(lock_root, None, "Demo-Server"):
-                pass
+                raise AssertionError("missing account identity unexpectedly acquired lock")
+        except RuntimeError:
+            pass
 
 
 def _account_lock_process_worker(lock_root, entered, release, attempted, label, hold):
