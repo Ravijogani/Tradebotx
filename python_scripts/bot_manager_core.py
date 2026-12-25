@@ -254,6 +254,33 @@ class _FailedAuthTracker:
 _auth_tracker = _FailedAuthTracker()
 
 
+_user_operation_locks_guard = threading.Lock()
+_user_operation_locks: dict[str, threading.RLock] = {}
+
+
+def serialize_user_bot_operation(function):
+    """Serialize start/stop control-plane operations for each user.
+
+    The registry's individual get/set calls are thread-safe, but a
+    check-process-spawn-set sequence must be atomic or simultaneous HTTP
+    requests can launch duplicate subprocesses for the same strategy. A
+    per-user lock also makes stop_all mutually exclusive with that user's
+    starts/stops without blocking unrelated users.
+    """
+    @wraps(function)
+    def wrapped(*args, **kwargs):
+        config = request.get_json(force=True, silent=True) or {}
+        user_id = config.get("user_id")
+        if not user_id:
+            return function(*args, **kwargs)
+        key = str(user_id)
+        with _user_operation_locks_guard:
+            lock = _user_operation_locks.setdefault(key, threading.RLock())
+        with lock:
+            return function(*args, **kwargs)
+    return wrapped
+
+
 def require_auth(get_secret):
     """Auth decorator factory. get_secret() is called per-request so the
     secret can be re-read from the environment without a server restart."""
@@ -430,6 +457,7 @@ def build_bot_blueprint(get_secret, bot_dir: Path, build_launch_args=None):
 
     @bp.route('/bot/start', methods=['POST'])
     @auth
+    @serialize_user_bot_operation
     def start_bot():
         try:
             config = request.get_json(force=True, silent=True) or {}
@@ -551,6 +579,7 @@ def build_bot_blueprint(get_secret, bot_dir: Path, build_launch_args=None):
 
     @bp.route('/bot/stop', methods=['POST'])
     @auth
+    @serialize_user_bot_operation
     def stop_bot():
         try:
             config = request.get_json(force=True, silent=True) or {}
