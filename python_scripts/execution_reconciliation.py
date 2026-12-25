@@ -224,6 +224,152 @@ def reconcile_market_order_position(
 
 
 
+def reconcile_close_order_result(
+    mt5_module: Any,
+    result: Any,
+    position_ticket: int,
+    expected_symbol: str,
+    expected_magic: int,
+    requested_volume: float,
+    prior_position_volume: float,
+) -> ExecutionOutcome:
+    """Verify an acknowledged close against its exact deal and remaining position.
+
+    Unknown responses remain unresolved: callers must persist a latch and must
+    never blindly retry. A confirmed close deal is joined by position_id, and
+    the post-close live volume must equal prior volume minus the broker fill.
+    """
+    ticket = _positive_int(position_ticket)
+    try:
+        requested = float(requested_volume)
+        prior = float(prior_position_volume)
+    except (TypeError, ValueError, OverflowError):
+        requested, prior = 0.0, 0.0
+    if (
+        not ticket or not expected_symbol or not math.isfinite(requested)
+        or not math.isfinite(prior) or requested <= 0 or prior <= 0
+        or requested > prior + 1e-9
+    ):
+        return ExecutionOutcome(
+            ExecutionStatus.UNRECONCILED, position_ticket=ticket,
+            reason="invalid close identity or requested/prior volume",
+        )
+
+    if result is None:
+        return ExecutionOutcome(
+            ExecutionStatus.UNRECONCILED, position_ticket=ticket,
+            reason="close order_send returned no result; execution may be uncertain",
+        )
+
+    retcode = getattr(result, "retcode", None)
+    done = getattr(mt5_module, "TRADE_RETCODE_DONE", 10009)
+    partial = getattr(mt5_module, "TRADE_RETCODE_DONE_PARTIAL", 10010)
+    rejected = getattr(mt5_module, "TRADE_RETCODE_REJECT", 10006)
+    if retcode == rejected:
+        return ExecutionOutcome(
+            ExecutionStatus.REJECTED, position_ticket=ticket,
+            reason="broker explicitly rejected close request",
+        )
+    if retcode not in (done, partial):
+        return ExecutionOutcome(
+            ExecutionStatus.UNRECONCILED, position_ticket=ticket,
+            order_ticket=_positive_int(getattr(result, "order", None)),
+            deal_ticket=_positive_int(getattr(result, "deal", None)),
+            reason=f"close response is ambiguous (retcode={retcode!r}); do not retry",
+        )
+
+    deal_ticket = _positive_int(getattr(result, "deal", None))
+    if not deal_ticket:
+        return ExecutionOutcome(
+            ExecutionStatus.UNRECONCILED, position_ticket=ticket,
+            reason="acknowledged close has no deal ticket",
+        )
+    try:
+        deals = mt5_module.history_deals_get(ticket=deal_ticket)
+    except Exception as exc:
+        return ExecutionOutcome(
+            ExecutionStatus.UNRECONCILED, position_ticket=ticket, deal_ticket=deal_ticket,
+            reason=f"close deal history lookup failed ({type(exc).__name__})",
+        )
+    if deals is None or len(deals) != 1:
+        return ExecutionOutcome(
+            ExecutionStatus.UNRECONCILED, position_ticket=ticket, deal_ticket=deal_ticket,
+            reason="close deal history is unavailable or ambiguous",
+        )
+
+    deal = deals[0]
+    if (
+        _positive_int(getattr(deal, "position_id", None)) != ticket
+        or getattr(deal, "symbol", None) != expected_symbol
+        or getattr(deal, "magic", None) != expected_magic
+    ):
+        return ExecutionOutcome(
+            ExecutionStatus.UNRECONCILED, position_ticket=ticket, deal_ticket=deal_ticket,
+            reason="close deal does not match expected position, symbol and strategy",
+        )
+    try:
+        filled = float(getattr(deal, "volume", 0.0) or 0.0)
+    except (TypeError, ValueError, OverflowError):
+        filled = 0.0
+    if not math.isfinite(filled) or filled <= 0 or filled > requested + 1e-9 or filled > prior + 1e-9:
+        return ExecutionOutcome(
+            ExecutionStatus.UNRECONCILED, position_ticket=ticket, deal_ticket=deal_ticket,
+            reason="close deal volume is invalid or exceeds requested volume",
+        )
+
+    try:
+        positions = mt5_module.positions_get(ticket=ticket)
+    except Exception as exc:
+        return ExecutionOutcome(
+            ExecutionStatus.UNRECONCILED, position_ticket=ticket, deal_ticket=deal_ticket,
+            filled_volume=filled,
+            reason=f"post-close position lookup failed ({type(exc).__name__})",
+        )
+    if positions is None or len(positions) > 1:
+        return ExecutionOutcome(
+            ExecutionStatus.UNRECONCILED, position_ticket=ticket, deal_ticket=deal_ticket,
+            filled_volume=filled, reason="post-close position state unavailable or ambiguous",
+        )
+
+    expected_remaining = max(0.0, prior - filled)
+    if not positions:
+        if expected_remaining > 1e-8:
+            return ExecutionOutcome(
+                ExecutionStatus.UNRECONCILED, position_ticket=ticket, deal_ticket=deal_ticket,
+                filled_volume=filled,
+                reason="position disappeared before the requested remaining volume was reconciled",
+            )
+    else:
+        live = positions[0]
+        try:
+            live_volume = float(getattr(live, "volume", 0.0) or 0.0)
+        except (TypeError, ValueError, OverflowError):
+            live_volume = 0.0
+        if (
+            _positive_int(getattr(live, "ticket", None)) != ticket
+            or getattr(live, "symbol", None) != expected_symbol
+            or getattr(live, "magic", None) != expected_magic
+            or not math.isfinite(live_volume) or live_volume <= 0
+            or abs(live_volume - expected_remaining) > 1e-7
+        ):
+            return ExecutionOutcome(
+                ExecutionStatus.UNRECONCILED, position_ticket=ticket, deal_ticket=deal_ticket,
+                filled_volume=filled,
+                reason="post-close live position does not match expected remaining volume",
+            )
+
+    status = (
+        ExecutionStatus.PARTIALLY_FILLED
+        if filled + 1e-9 < requested else ExecutionStatus.FILLED
+    )
+    return ExecutionOutcome(
+        status, order_ticket=_positive_int(getattr(result, "order", None)),
+        deal_ticket=deal_ticket, position_ticket=ticket, filled_volume=filled,
+        fill_price=getattr(deal, "price", None),
+        reason="close deal and remaining broker position reconciled",
+    )
+
+
 def execution_latch_path(data_dir: str, account_login: Any, account_server: str) -> str:
     """Stable per-account latch path; never contains credentials."""
     import hashlib
