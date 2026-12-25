@@ -146,7 +146,12 @@ class BotRegistry:
                 self.key_str(key): {k: v for k, v in info.items() if k != 'process'}
                 for key, info in self._bots.items()
             }
-            self._state_path.write_text(json.dumps(serializable), encoding='utf-8')
+            # Never truncate the last known-good registry if the manager
+            # is interrupted during a write. Replace atomically so startup
+            # reconciliation sees either the old complete snapshot or the new one.
+            temp_path = self._state_path.with_name(self._state_path.name + ".tmp")
+            temp_path.write_text(json.dumps(serializable), encoding='utf-8')
+            os.replace(temp_path, self._state_path)
         except OSError as e:
             logger.warning(f"Could not persist bot registry state: {e}")
 
