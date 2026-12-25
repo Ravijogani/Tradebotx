@@ -533,6 +533,11 @@ def build_bot_blueprint(get_secret, bot_dir: Path, build_launch_args=None):
             # `ps`/Task Manager's "Command line" column or WMI, in addition to
             # whatever ends up in this process's own debug logs.
             child_env = dict(os.environ)
+            # Preserve the vault record identity independently of the MT5
+            # login/server tuple. A user's primary account may change while
+            # this process is running; the strategy row remains bound to the
+            # exact account selected at reservation time.
+            child_env['MT5_ACCOUNT_ID'] = str(config.get('mt5_account_id', ''))
             child_env['MT5_PASSWORD'] = str(config.get('mt5_password', ''))
             child_env['SUPABASE_SERVICE_KEY'] = str(config.get('supabase_service_key', ''))
             if config.get('gemini_api_key'):
@@ -566,6 +571,7 @@ def build_bot_blueprint(get_secret, bot_dir: Path, build_launch_args=None):
                 'started_at': datetime.now().isoformat(),
                 'user_id': user_id,
                 'strategy_id': strategy_id,
+                'mt5_account_id': config.get('mt5_account_id'),
                 'strategy_name': strategy_name,
             })
 
