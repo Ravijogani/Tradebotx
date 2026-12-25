@@ -183,6 +183,7 @@ serve(async (req) => {
           status: 'stopped',
           bot_pid: null,
           start_reservation_token: null,
+          start_reservation_consumed_at: null,
           stopped_at: new Date().toISOString(),
         })
         .eq('id', userStrategy.id)
@@ -214,6 +215,7 @@ serve(async (req) => {
           status: 'stopped',
           bot_pid: null,
           start_reservation_token: null,
+          start_reservation_consumed_at: null,
           stopped_at: new Date().toISOString(),
         })
         .eq('id', userStrategy.id)
