@@ -714,23 +714,13 @@ def validate_trade_risk(signal: Dict, account_equity: float) -> Tuple[bool, str]
             if potential_total_drawdown_pct > config.MAX_DRAWDOWN_PERCENT:
                 return False, f"Potential drawdown {potential_total_drawdown_pct:.2f}% would exceed limit {config.MAX_DRAWDOWN_PERCENT}%"
 
-        open_count = len(state.open_positions)
-        if open_count >= config.MAX_CONCURRENT_TRADES:
-            return False, f"Max concurrent trades reached ({open_count}/{config.MAX_CONCURRENT_TRADES})"
-
-        # --- CURRENCY CONCENTRATION ---
-        # Counting positions does not see that long EURUSD + long GBPUSD +
-        # long AUDUSD is one short-USD trade at triple size: three tickets,
-        # one macro bet, and one USD rally takes all three stops together.
-        # This bot holds for days and had no correlation control of any kind,
-        # which mattered little at 6 symbols and matters a great deal at 13
-        # (seven of them USD pairs). Nets exposure per currency instead, so a
-        # genuine hedge like long EURUSD + long USDCHF still passes.
-        _ok, _why = risk_limits.check_currency_exposure(
-            symbol, signal.get('direction', 'BUY'), state.open_positions.values()
+        account_ok, account_reason = risk_limits.check_account_exposure(
+            mt5, symbol, signal.get('direction'),
+            actual_risk_percent, config.MAX_CONCURRENT_TRADES,
+            risk_limits.PLATFORM_MAX_DAILY_LOSS_PERCENT,
         )
-        if not _ok:
-            return False, _why
+        if not account_ok:
+            return False, f"Account-wide exposure gate: {account_reason}"
 
         if state.daily_trades >= config.MAX_DAILY_TRADES:
             return False, f"Max daily trades reached ({state.daily_trades}/{config.MAX_DAILY_TRADES})"
