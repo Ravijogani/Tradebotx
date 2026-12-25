@@ -3746,9 +3746,12 @@ def manage_intraday_positions():
        - Action: Trail SL at distance of 1.0 * R
     """
     positions = mt5.positions_get()
+    if positions is None:
+        logger.warning("[MANAGE] MT5 positions unavailable; preserving state and retrying")
+        return
     if not positions:
         return
-    
+
     for pos in positions:
         ticket = pos.ticket
         symbol = pos.symbol
@@ -3759,18 +3762,38 @@ def manage_intraday_positions():
         
         # Get position info from state
         if ticket not in state.open_positions:
-            # Try to recover rudimentary state if missing (e.g. from restart)
+            # Reconstruct only from broker facts; never invent a synthetic stop distance.
+            opened_at = datetime.fromtimestamp(pos.time, tz=timezone.utc)
             state.open_positions[ticket] = {
                 'symbol': symbol,
                 'direction': "BUY" if pos.type == mt5.POSITION_TYPE_BUY else "SELL",
                 'entry_price': pos.price_open,
-                'initial_sl': pos.sl if pos.sl > 0 else (pos.price_open - 0.0050 if pos.type == mt5.POSITION_TYPE_BUY else pos.price_open + 0.0050), # Fallback estimate
-                'stop_loss': pos.sl,
-                'opened_at': datetime.now(timezone.utc),
+                'initial_sl': float(pos.sl or 0.0),
+                'stop_loss': float(pos.sl or 0.0),
+                'opened_at': opened_at,
                 'breakeven_done': False
             }
-        
+            state.position_open_times[ticket] = opened_at
+
         pos_info = state.open_positions[ticket]
+        # An activated position without a broker-side SL must not be treated as
+        # protected by an estimated local stop. Latch the account and leave the
+        # position visible for operator action.
+        if not pos.sl or float(pos.sl) <= 0:
+            state.execution_uncertain = True
+            _missing = getattr(state, '_missing_sl_tickets', set())
+            if ticket not in _missing:
+                _missing.add(ticket)
+                state._missing_sl_tickets = _missing
+                if not write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER,
+                                             symbol, f"intraday position {ticket} has no broker-side stop loss"):
+                    raise SystemExit("Intraday missing-stop latch persistence failed")
+                logger.critical(f"[RECOVERY HALT] Position {ticket} has no broker-side stop loss")
+            continue
+        if not pos_info.get('initial_sl'):
+            pos_info['initial_sl'] = float(pos.sl)
+        pos_info['stop_loss'] = float(pos.sl)
+
         entry_price = pos_info['entry_price']
         current_sl = pos_info['stop_loss']
         initial_sl = pos_info.get('initial_sl', current_sl) # Fallback to current if initial missing
