@@ -30,7 +30,7 @@ import google.generativeai as genai
 import market_intelligence as mi
 import bot_control
 import risk_limits
-from execution_reconciliation import (ExecutionStatus, classify_market_order_result, reconcile_market_order_position, read_execution_latch, write_execution_latch, serialized_account_execution)
+from execution_reconciliation import (ExecutionStatus, classify_market_order_result, reconcile_market_order_position, read_execution_latch, write_execution_latch, serialized_account_execution, read_strategy_exposure_snapshot)
 import structure_tools as st
 import decision_journal as dj
 from datetime import datetime, timezone, timedelta
@@ -4230,95 +4230,85 @@ def close_position(position):
         return False
 
 def recover_existing_positions():
-    """
-    Recover existing MT5 positions on bot startup
-    
-    This ensures positions opened before bot stopped/crashed are managed properly
-    """
-    try:
-        positions = mt5.positions_get()
-        
-        if not positions:
-            logger.info("[RECOVERY] No existing positions found")
-            return
-        
-        logger.info(f"[RECOVERY] Found {len(positions)} existing positions - recovering...")
-        
-        recovered_count = 0
-        old_positions_count = 0
-        
-        for pos in positions:
-            ticket = pos.ticket
-            symbol = pos.symbol
-            
-            # Track ALL positions for equity accuracy (not just our magic)
-            if hasattr(pos, 'magic') and pos.magic != MAGIC_NUMBER:
-                # External position (from manual trade or other bot)
-                ext_pnl = pos.profit
-                logger.warning(
-                    f"[RECOVERY] EXTERNAL position detected: {symbol} "
-                    f"lot={pos.volume} P&L=${ext_pnl:.2f} magic={pos.magic} "
-                    f"-- will affect equity but NOT managed by this bot"
-                )
-                continue  # Don't manage it, just note it
+    """Recover only from a complete broker snapshot; never treat None as empty."""
+    snapshot = read_strategy_exposure_snapshot(mt5, MAGIC_NUMBER)
+    if not snapshot.ok:
+        state.execution_uncertain = True
+        saved = write_execution_latch(
+            DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, "STARTUP_RECOVERY",
+            snapshot.reason,
+        )
+        if not saved:
+            raise SystemExit("Intraday startup recovery latch persistence failed")
+        logger.critical(f"[RECOVERY HALT] {snapshot.reason}; new entries disabled")
+        return False
 
-            if hasattr(pos, 'magic') and pos.magic == MAGIC_NUMBER:
-                # Reconstruct position info
-                direction = "BUY" if pos.type == mt5.POSITION_TYPE_BUY else "SELL"
-                
-                # Get current market data for ATR
-                df = get_market_data(symbol, config.ENTRY_TF, 50)
+    positions = snapshot.positions
+    pending_orders = snapshot.pending_orders
+    recovery_halt = False
+    if pending_orders:
+        recovery_halt = True
+        state.execution_uncertain = True
+        reason = f"{len(pending_orders)} strategy-owned pending order(s) require startup reconciliation"
+        if not write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER,
+                                     "PENDING_ORDERS", reason):
+            raise SystemExit("Intraday pending-order recovery latch persistence failed")
+        logger.critical(f"[RECOVERY HALT] {reason}; new entries disabled")
+
+    if not positions:
+        logger.info("[RECOVERY] Broker confirms no strategy-owned open positions")
+        return not recovery_halt
+
+    logger.info(f"[RECOVERY] Recovering {len(positions)} broker-confirmed position(s)")
+    recovered_count = 0
+    old_positions_count = 0
+
+    for pos in positions:
+        ticket, symbol = pos.ticket, pos.symbol
+        direction = "BUY" if pos.type == mt5.POSITION_TYPE_BUY else "SELL"
+        position_open_time = datetime.fromtimestamp(pos.time, tz=timezone.utc)
+        duration_hours = (datetime.now(timezone.utc) - position_open_time).total_seconds() / 3600
+
+        if not pos.sl or float(pos.sl) <= 0:
+            recovery_halt = True
+            state.execution_uncertain = True
+            reason = f"strategy position {ticket} ({symbol}) has no broker-side stop loss"
+            if not write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER,
+                                         symbol, reason):
+                raise SystemExit("Intraday missing-stop recovery latch persistence failed")
+            logger.critical(f"[RECOVERY HALT] {reason}; position remains under management")
+
+        df = get_market_data(symbol, config.ENTRY_TF, 50)
+        atr = 0.0
+        if df is not None:
+            try:
+                atr = float(calculate_atr(df['high'], df['low'], df['close'],
+                                          config.ATR_PERIOD).iloc[-1])
+            except Exception:
                 atr = 0.0
-                if df is not None:
-                    atr = calculate_atr(df['high'], df['low'], df['close'], config.ATR_PERIOD).iloc[-1]
-                
-                # Calculate position duration
-                position_open_time = datetime.fromtimestamp(pos.time, tz=timezone.utc)
-                duration_hours = (datetime.now(timezone.utc) - position_open_time).total_seconds() / 3600
-                
-                # Add to state
-                state.open_positions[ticket] = {
-                    'symbol': symbol,
-                    'direction': direction,
-                    'entry_price': pos.price_open,
-                    'initial_sl': pos.sl,       # * Store recovered SL as Initial
-                    'stop_loss': pos.sl,
-                    'tp1': pos.tp,
-                    'lot_size': pos.volume,
-                    'atr': atr,
-                    'strategy': 'RECOVERED',  # Mark as recovered
-                    'opened_at': position_open_time,
-                    'breakeven_done': False,  # Will be checked by management
-                    'trailing_done': False,   # Will be checked by management
-                    'trailing_active': False  # Will be activated if criteria met
-                }
-                
-                state.position_open_times[ticket] = position_open_time
-                
-                logger.info(f"[RECOVERY] {symbol} {direction} | Ticket: {ticket} | Duration: {duration_hours:.1f}h | P&L: ${pos.profit:.2f}")
-                
-                # Warn if position is older than max duration
-                if duration_hours > config.MAX_POSITION_DURATION_HOURS:
-                    logger.warning(f"[WARNING] Position {ticket} ({symbol}) has been open for {duration_hours:.1f}h (max: {config.MAX_POSITION_DURATION_HOURS}h)")
-                    logger.warning(f"[WARNING] This position will be auto-closed by duration management")
-                    old_positions_count += 1
-                
-                recovered_count += 1
-        
-        logger.info(f"[RECOVERY] Successfully recovered {recovered_count} positions")
-        
-        # Log warnings
-        if old_positions_count > 0:
-            logger.warning(f"[WARNING] {old_positions_count} positions exceed max duration - will be closed soon")
-        
-        # Log current exposure
-        if recovered_count > 0:
-            total_exposure = sum(pos.profit for pos in positions if hasattr(pos, 'magic') and pos.magic == MAGIC_NUMBER)
-            logger.info(f"[RECOVERY] Total P&L from recovered positions: ${total_exposure:.2f}")
-            logger.info(f"[RECOVERY] These positions will now be managed (breakeven, trailing, session close)")
-            
-    except Exception as e:
-        logger.error(f"[ERROR] Failed to recover existing positions: {e}", exc_info=True)
+
+        state.open_positions[ticket] = {
+            'symbol': symbol, 'direction': direction,
+            'entry_price': pos.price_open, 'initial_sl': pos.sl,
+            'stop_loss': pos.sl, 'tp1': pos.tp, 'lot_size': pos.volume,
+            'atr': atr, 'strategy': 'RECOVERED',
+            'opened_at': position_open_time,
+            'breakeven_done': False, 'trailing_done': False,
+            'trailing_active': False,
+        }
+        state.position_open_times[ticket] = position_open_time
+        recovered_count += 1
+        if duration_hours > config.MAX_POSITION_DURATION_HOURS:
+            old_positions_count += 1
+            logger.warning(f"[RECOVERY] Position {ticket} exceeds max duration ({duration_hours:.1f}h)")
+
+        logger.info(f"[RECOVERY] {symbol} {direction} | Ticket: {ticket} | "
+                    f"Duration: {duration_hours:.1f}h | P&L: ${pos.profit:.2f}")
+
+    logger.info(f"[RECOVERY] Broker-confirmed recovery complete: {recovered_count} position(s)")
+    if old_positions_count:
+        logger.warning(f"[RECOVERY] {old_positions_count} position(s) exceed configured duration")
+    return not recovery_halt
 
 def check_session_based_exits():
     """Close positions before session closes"""
