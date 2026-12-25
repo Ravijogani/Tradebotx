@@ -100,9 +100,7 @@ def test_start_does_not_clear_reservation_on_ambiguous_trigger_failure():
     assert "preserving the start reservation for reconciliation" in START
     assert "Bot start outcome is uncertain" in START
     assert "status: 'stopped'" not in START
-    assert TRIGGER.index("LIGHTSAIL_BOT_MANAGER_URL || !BOT_MANAGER_SECRET") < TRIGGER.index(
-        "consume_strategy_start_reservation"
-    )
+    assert "if (action === 'start' && !managerEndpoint)" in TRIGGER
 
 def test_worker_transport_requires_https_before_any_secret_is_sent():
     assert "parsedManagerUrl.protocol !== 'https:'" in TRIGGER
