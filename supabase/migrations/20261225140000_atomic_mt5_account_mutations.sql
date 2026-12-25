@@ -300,8 +300,11 @@ BEGIN
       RAISE EXCEPTION 'MT5 vault accounts must be deleted through the secure account endpoint';
     ELSIF TG_OP = 'UPDATE' THEN
       IF NEW.is_active IS DISTINCT FROM OLD.is_active
-         OR NEW.is_primary IS DISTINCT FROM OLD.is_primary THEN
-        RAISE EXCEPTION 'MT5 account active/primary state is server-managed';
+         OR NEW.is_primary IS DISTINCT FROM OLD.is_primary
+         OR NEW.mt5_account IS DISTINCT FROM OLD.mt5_account
+         OR NEW.mt5_server IS DISTINCT FROM OLD.mt5_server
+         OR NEW.mt5_password IS DISTINCT FROM OLD.mt5_password THEN
+        RAISE EXCEPTION 'MT5 credentials and account control state must be changed through a secure server endpoint';
       END IF;
     END IF;
   END IF;
