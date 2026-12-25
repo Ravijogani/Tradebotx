@@ -57,6 +57,10 @@ class BotManagerConcurrencyTests(unittest.TestCase):
         self.assertIn("config.get('mt5_account_id', '')", SOURCE)
         self.assertIn("'mt5_account_id': config.get('mt5_account_id')", SOURCE)
 
+    def test_manager_rejects_starts_without_vault_account_identity(self):
+        self.assertIn("mt5_account_id required for account-bound bot start", SOURCE)
+        self.assertIn("if not isinstance(mt5_account_id, str)", SOURCE)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
