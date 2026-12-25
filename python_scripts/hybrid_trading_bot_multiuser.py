@@ -9273,34 +9273,43 @@ def flatten_for_weekend() -> int:
     """
     closed = 0
     try:
-        for pos in (mt5.positions_get() or []):
+        positions = mt5.positions_get()
+        if positions is None:
+            state.execution_uncertain = True
+            reason = "weekend flatten could not read broker positions"
+            if not write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER,
+                                         "WEEKEND_FLAT", reason):
+                raise SystemExit("Weekend position snapshot latch persistence failed")
+            logger.critical(f"[WEEKEND HALT] {reason}; new entries halted")
+            return closed
+        for pos in positions:
             if pos.magic != MAGIC_NUMBER:
                 continue
-            tick = mt5.symbol_info_tick(pos.symbol)
-            if not tick:
-                continue
-            res = mt5.order_send({
-                "action": mt5.TRADE_ACTION_DEAL, "position": pos.ticket,
-                "symbol": pos.symbol, "volume": pos.volume,
-                "type": mt5.ORDER_TYPE_SELL if pos.type == 0 else mt5.ORDER_TYPE_BUY,
-                "price": tick.bid if pos.type == 0 else tick.ask,
-                "deviation": 50, "magic": MAGIC_NUMBER,
-                "comment": "WeekendFlat",
-                "type_time": mt5.ORDER_TIME_GTC, "type_filling": mt5.ORDER_FILLING_IOC,
-            })
-            if res and getattr(res, 'retcode', None) == mt5.TRADE_RETCODE_DONE:
+            if close_position_safely(pos, "WeekendFlat"):
                 closed += 1
-                logger.info(f"[WEEKEND] closed {pos.symbol} #{pos.ticket} before the weekly close")
+                logger.info(f"[WEEKEND] broker-confirmed close {pos.symbol} #{pos.ticket}")
             else:
-                logger.warning(f"[WEEKEND] could not close {pos.symbol} #{pos.ticket}: "
-                               f"{getattr(res, 'comment', 'no result')}")
+                logger.warning(f"[WEEKEND] close for {pos.symbol} #{pos.ticket} was not confirmed")
 
-        for order in (mt5.orders_get() or []):
+        orders = mt5.orders_get()
+        if orders is None:
+            state.execution_uncertain = True
+            reason = "weekend flatten could not read broker pending orders"
+            if not write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER,
+                                         "WEEKEND_FLAT", reason):
+                raise SystemExit("Weekend pending-order snapshot latch persistence failed")
+            logger.critical(f"[WEEKEND HALT] {reason}; new entries halted")
+            return closed
+        for order in orders:
             if getattr(order, 'magic', None) != MAGIC_NUMBER:
                 continue
-            order_delete_compat(order.ticket)
-            closed += 1
-            logger.info(f"[WEEKEND] cancelled resting order {order.symbol} #{order.ticket}")
+            if order_delete_compat(order.ticket):
+                closed += 1
+                logger.info(f"[WEEKEND] broker-confirmed cancellation {order.symbol} #{order.ticket}")
+            else:
+                logger.warning(f"[WEEKEND] cancellation for {order.symbol} #{order.ticket} was not confirmed")
+    except SystemExit:
+        raise
     except Exception as e:
         logger.error(f"[WEEKEND] flatten failed: {e}")
     return closed
