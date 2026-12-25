@@ -241,19 +241,7 @@ def test_swappy_pending_entry_obeys_account_execution_latch():
     assert "read_execution_latch(" in body
 
 
-if __name__ == "__main__":
-    tests = [value for name, value in globals().copy().items()
-             if name.startswith("test_") and callable(value)]
-    failures = []
-    for test in tests:
-        try:
-            test()
-            print("PASS:", test.__name__)
-        except Exception as exc:
-            failures.append((test.__name__, exc))
-            print("FAIL:", test.__name__, repr(exc))
-    print(f"\n{len(tests) - len(failures)} passed, {len(failures)} failed")
-    raise SystemExit(bool(failures))
+
 
 
 
@@ -495,4 +483,16 @@ def test_account_execution_guard_serializes_separate_processes(tmp_path):
     first.join(5)
     second.join(5)
     assert first.exitcode == 0
-    assert second.exitcode == 0
+    assert second.exitcode == 0\n\n\nif __name__ == "__main__":
+    tests = [value for name, value in globals().copy().items()
+             if name.startswith("test_") and callable(value)]
+    failures = []
+    for test in tests:
+        try:
+            test()
+            print("PASS:", test.__name__)
+        except Exception as exc:
+            failures.append((test.__name__, exc))
+            print("FAIL:", test.__name__, repr(exc))
+    print(f"\n{len(tests) - len(failures)} passed, {len(failures)} failed")
+    raise SystemExit(bool(failures))\n
