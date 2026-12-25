@@ -104,7 +104,7 @@ from supabase import create_client, Client
 import market_intelligence as mi
 import bot_control
 import risk_limits
-from execution_reconciliation import (ExecutionStatus, classify_market_order_result, reconcile_market_order_position, read_execution_latch, write_execution_latch, serialized_account_execution, read_strategy_exposure_snapshot, reconcile_close_order_result)
+from execution_reconciliation import (ExecutionStatus, classify_market_order_result, reconcile_market_order_position, read_execution_latch, write_execution_latch, serialized_account_execution, read_strategy_exposure_snapshot, reconcile_close_order_result, reconcile_position_protection)
 import decision_journal as dj
 import structure_tools as st
 
@@ -1152,17 +1152,52 @@ def place_swing_trade(signal: Dict, account_equity: float) -> bool:
         return False
 
 
+@serialized_account_execution
 def modify_position_sl(position, new_sl: float) -> bool:
+    """Modify SL only after exact broker-side protection verification."""
+    ticket, symbol = int(position.ticket), str(position.symbol)
     try:
-        symbol_info = mt5.symbol_info(position.symbol)
+        positions = mt5.positions_get(ticket=ticket)
+        if positions is None or len(positions) != 1:
+            reason = "live position unavailable or ambiguous before SL modification"
+            state.execution_uncertain = True
+            if not write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, symbol, reason):
+                raise SystemExit("Swing SL preflight latch persistence failed")
+            logger.critical(f"[PROTECTION HALT] {symbol} #{ticket}: {reason}; new entries halted")
+            return False
+        live = positions[0]
+        if getattr(live, "magic", None) != MAGIC_NUMBER or live.symbol != symbol:
+            logger.error(f"[PROTECTION] Refusing SL modification for mismatched position {ticket}")
+            return False
+        symbol_info = mt5.symbol_info(symbol)
         if not symbol_info:
             return False
+        rounded_sl = round(float(new_sl), symbol_info.digits)
+        previous_sl, previous_tp = float(live.sl or 0.0), float(live.tp or 0.0)
         request = {
-            "action": mt5.TRADE_ACTION_SLTP, "symbol": position.symbol,
-            "position": position.ticket, "sl": round(new_sl, symbol_info.digits), "tp": position.tp,
+            "action": mt5.TRADE_ACTION_SLTP, "symbol": symbol,
+            "position": ticket, "sl": rounded_sl, "tp": previous_tp,
         }
         result = mt5.order_send(request)
-        return bool(result and result.retcode == mt5.TRADE_RETCODE_DONE)
+        outcome = reconcile_position_protection(
+            mt5, result, ticket, symbol, MAGIC_NUMBER,
+            rounded_sl, previous_tp, previous_sl, previous_tp,
+        )
+        if outcome.status == ExecutionStatus.FILLED:
+            return True
+        if outcome.status in (ExecutionStatus.REJECTED, ExecutionStatus.NOT_APPLIED):
+            logger.warning(f"[PROTECTION] SL update not applied for {symbol} #{ticket}: {outcome.reason}")
+            return False
+        state.execution_uncertain = True
+        if not write_execution_latch(
+            DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, symbol,
+            f"swing SL protection unresolved: {outcome.reason}",
+        ):
+            raise SystemExit("Swing SL uncertainty latch persistence failed")
+        logger.critical(f"[PROTECTION HALT] {symbol} #{ticket}: {outcome.reason}; new entries halted")
+        return False
+    except SystemExit:
+        raise
     except Exception as e:
         logger.error(f"[ERROR] Exception modifying SL: {e}")
         return False
