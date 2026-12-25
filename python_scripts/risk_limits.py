@@ -504,6 +504,7 @@ def check_account_exposure(
     incoming_risk_percent: float,
     max_concurrent_trades: int,
     max_total_risk_percent: float = PLATFORM_MAX_DAILY_LOSS_PERCENT,
+    account_equity: Optional[float] = None,
 ) -> Tuple[bool, str]:
     """Validate a proposed entry against the complete broker account book.
 
@@ -536,9 +537,11 @@ def check_account_exposure(
                 f"({committed_count}/{max_count}, positions + pending orders)"
             )
 
-        account = mt5_module.account_info()
+        if account_equity is None:
+            account = mt5_module.account_info()
+            account_equity = getattr(account, "equity", 0.0) if account else 0.0
         try:
-            equity = float(getattr(account, "equity", 0.0) or 0.0)
+            equity = float(account_equity or 0.0)
         except (TypeError, ValueError, OverflowError):
             equity = 0.0
         if not math.isfinite(equity) or equity <= 0:
