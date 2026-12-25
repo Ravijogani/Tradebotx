@@ -3216,6 +3216,14 @@ def validate_trade_risk(signal: Dict, account_equity: float) -> Tuple[bool, str]
             return False, (f"Trade risk {actual_risk_percent:.2f}% exceeds per-trade "
                            f"limit {config.MAX_RISK_PER_TRADE_PERCENT}% after final sizing")
 
+        account_ok, account_reason = risk_limits.check_account_exposure(
+            mt5, symbol, signal.get('direction'),
+            actual_risk_percent, config.MAX_CONCURRENT_TRADES,
+            risk_limits.PLATFORM_MAX_DAILY_LOSS_PERCENT,
+        )
+        if not account_ok:
+            return False, f"Account-wide exposure gate: {account_reason}"
+
         # Persist the exact target used by the validator so execution cannot
         # silently rebuild a larger, untapered lot a few lines later.
         signal['_validated_risk_percent'] = effective_risk_target
