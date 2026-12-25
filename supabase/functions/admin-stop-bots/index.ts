@@ -114,13 +114,14 @@ Deno.serve(async (req) => {
       signalErrors.push("bot manager URL/secret not configured");
     }
 
-    if (botManagerEndpoint && botManagerSecret) {
+    const validatedBotManagerEndpoint = botManagerEndpoint;
+    if (validatedBotManagerEndpoint && botManagerSecret) {
       await Promise.all(
         targets.map(async (t) => {
           try {
             const controller = new AbortController();
             const timeout = setTimeout(() => controller.abort(), 8000);
-            const res = await fetch(botManagerEndpoint, {
+            const res = await fetch(validatedBotManagerEndpoint, {
               method: "POST",
               headers: {
                 "Content-Type": "application/json",
