@@ -528,6 +528,17 @@ def test_all_integrated_sl_tp_modifiers_verify_broker_state_and_latch():
         assert "@serialized_account_execution" in source[max(0, start - 50):start], filename
 
 
+def test_intraday_partial_close_uses_shared_close_reconciliation():
+    source = (ROOT / "intraday.py").read_text(encoding="utf-8")
+    start = source.index("def close_intraday_partial_position(")
+    end = source.find("\ndef ", start + 10)
+    body = source[start: end if end >= 0 else len(source)]
+    assert "reconcile_close_order_result(" in body
+    assert "write_execution_latch(" in body
+    assert "@serialized_account_execution" in source[max(0, start - 50):start]
+    assert "close_intraday_partial_position(pos, close_half_volume)" in source
+
+
 def _account_lock_process_worker(lock_root, entered, release, attempted, label, hold):
     from execution_reconciliation import account_execution_guard
     attempted.set()
