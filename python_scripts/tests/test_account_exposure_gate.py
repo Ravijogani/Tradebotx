@@ -147,9 +147,15 @@ def test_all_primary_engines_use_the_shared_account_gate():
             and node.name == function_name
         )
         body = __import__("ast").get_source_segment(source, fn)
-        assert "risk_limits.check_account_exposure(" in body, filename
-        prefix = source[:fn.lineno - 1].rstrip()
-        assert prefix.endswith("@serialized_account_execution"), filename
+        assert "risk_limits.check_account_exposure(" in body, (
+            f"{filename}: serialized entry function lacks in-lock account recheck"
+        )
+        decorator_names = {
+            getattr(item, "id", None) for item in fn.decorator_list
+        }
+        assert "serialized_account_execution" in decorator_names, (
+            f"{filename}: entry function is not serialized"
+        )
     for filename in ("intraday.py", "structural_swing_pro.py"):
         source = (ROOT / filename).read_text(encoding="utf-8")
         assert "account_equity=account_equity" in source, filename
