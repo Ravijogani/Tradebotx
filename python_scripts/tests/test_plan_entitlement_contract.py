@@ -78,7 +78,7 @@ def test_strategy_start_uses_database_owned_atomic_slot_reservation():
     assert "reserve_strategy_slot" in RESERVATION
     assert "pg_advisory_xact_lock" in RESERVATION
     assert "count(*)" in RESERVATION
-    assert "status IN ('running', 'stopping')" in RESERVATION
+    assert "status IN ('running', 'stopping', 'crashed')" in RESERVATION
     assert "status = 'starting'" in RESERVATION
     assert "start_reservation_consumed_at IS NOT NULL" in RESERVATION
     assert "p.max_strategies" in RESERVATION
