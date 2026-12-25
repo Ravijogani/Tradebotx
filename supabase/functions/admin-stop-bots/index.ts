@@ -92,17 +92,39 @@ Deno.serve(async (req) => {
     let signalled = 0;
     const signalErrors: string[] = [];
 
+    let botManagerEndpoint: string | null = null;
     if (botManagerUrl && botManagerSecret) {
+      try {
+        const parsedManagerUrl = new URL(botManagerUrl);
+        if (
+          parsedManagerUrl.protocol !== "https:" ||
+          parsedManagerUrl.username ||
+          parsedManagerUrl.password ||
+          parsedManagerUrl.search ||
+          parsedManagerUrl.hash
+        ) {
+          throw new Error("Bot-manager URL must be HTTPS and must not contain embedded credentials, query strings or fragments.");
+        }
+        parsedManagerUrl.pathname = `${parsedManagerUrl.pathname.replace(/\\/+$/, "")}/bot/stop`;
+        botManagerEndpoint = parsedManagerUrl.toString();
+      } catch {
+        signalErrors.push("Bot manager URL is invalid or not HTTPS; no control secret was sent");
+      }
+    } else {
+      signalErrors.push("bot manager URL/secret not configured");
+    }
+
+    if (botManagerEndpoint && botManagerSecret) {
       await Promise.all(
         targets.map(async (t) => {
           try {
             const controller = new AbortController();
             const timeout = setTimeout(() => controller.abort(), 8000);
-            const res = await fetch(`${botManagerUrl}/bot/stop`, {
+            const res = await fetch(botManagerEndpoint, {
               method: "POST",
               headers: {
                 "Content-Type": "application/json",
-                "x-custom-auth": botManagerSecret,
+                "Authorization": `Bearer ${botManagerSecret}`,
               },
               body: JSON.stringify({ user_id: t.user_id, strategy_id: t.strategy_id }),
               signal: controller.signal,
@@ -115,8 +137,6 @@ Deno.serve(async (req) => {
           }
         }),
       );
-    } else {
-      signalErrors.push("bot manager URL/secret not configured");
     }
 
     await adminClient.from("admin_activity_logs").insert({
