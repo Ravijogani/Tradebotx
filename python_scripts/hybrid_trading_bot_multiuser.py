@@ -9248,10 +9248,37 @@ def order_delete_compat(ticket, close_if_activated: bool = False) -> bool:
     outcome = reconcile_pending_order_activation(
         mt5, order_id, order.symbol, MAGIC_NUMBER, expected_order_volume
     )
-    if outcome.status == ExecutionStatus.REJECTED:
+    reason = ""
+    if outcome.status == ExecutionStatus.PARTIALLY_FILLED:
+        # A pending order can partially activate while cancellation is in
+        # flight. Cancel and verify any residual order before treating the
+        # resulting position as stable.
+        try:
+            residual_orders = mt5.orders_get(ticket=order_id)
+        except Exception:
+            residual_orders = None
+        if residual_orders is None:
+            reason = "partial activation residual-order lookup returned an error"
+        elif residual_orders:
+            remove_result = mt5.order_send({
+                "action": mt5.TRADE_ACTION_REMOVE, "order": order_id,
+            })
+            try:
+                remaining_orders = mt5.orders_get(ticket=order_id)
+            except Exception:
+                remaining_orders = None
+            if (not remove_result or getattr(remove_result, "retcode", None) != mt5.TRADE_RETCODE_DONE
+                    or remaining_orders is None or remaining_orders):
+                reason = "partial activation residual order could not be cancelled and verified"
+            else:
+                outcome = reconcile_pending_order_activation(
+                    mt5, order_id, order.symbol, MAGIC_NUMBER, expected_order_volume
+                )
+
+    if not reason and outcome.status == ExecutionStatus.REJECTED:
         logger.info(f"[CANCEL] Broker history confirms pending order #{order_id} ended without a fill")
         return True
-    if outcome.status == ExecutionStatus.FILLED and outcome.position_ticket:
+    if not reason and outcome.status in (ExecutionStatus.FILLED, ExecutionStatus.PARTIALLY_FILLED) and outcome.position_ticket:
         if close_if_activated:
             try:
                 positions = mt5.positions_get(ticket=outcome.position_ticket)
@@ -9269,7 +9296,7 @@ def order_delete_compat(ticket, close_if_activated: bool = False) -> bool:
                 f"pending order #{order_id} activated during cancellation as position "
                 f"#{outcome.position_ticket}; retain strategy state for watcher reconciliation"
             )
-    else:
+    elif not reason:
         reason = f"pending-order cancellation unresolved: {outcome.reason}"
 
     state.execution_uncertain = True
