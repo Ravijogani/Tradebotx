@@ -1695,6 +1695,7 @@ export type Database = {
       }
       create_mt5_account: {
         Args: {
+          p_user_id: string
           p_account_name: string
           p_account_size: number
           p_broker_name: string | null
