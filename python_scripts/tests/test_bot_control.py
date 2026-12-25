@@ -153,9 +153,38 @@ sb = FakeSupabase({
         'status': 'running',
         'mt5_account_id': 'account-selected-at-start',
     }],
+    'user_mt5_accounts': [{'is_active': True}],
 })
 check("worker and persisted MT5 account IDs match -> no stop",
       bc.check_remote_stop(sb, 'u1', 's1') is None)
+
+reset_cache()
+sb = FakeSupabase({
+    'platform_settings': [],
+    'user_strategies': [{
+        'is_running': True,
+        'status': 'running',
+        'mt5_account_id': 'account-selected-at-start',
+    }],
+    'user_mt5_accounts': [{'is_active': False}],
+})
+sig = bc.check_remote_stop(sb, 'u1', 's1')
+check("deactivated bound MT5 account -> immediate StopSignal",
+      sig is not None and sig.reason == 'account_inactive')
+
+reset_cache()
+sb = FakeSupabase({
+    'platform_settings': [],
+    'user_strategies': [{
+        'is_running': True,
+        'status': 'running',
+        'mt5_account_id': 'account-selected-at-start',
+    }],
+    'user_mt5_accounts': [],
+})
+sig = bc.check_remote_stop(sb, 'u1', 's1')
+check("deleted bound MT5 account -> immediate StopSignal",
+      sig is not None and sig.reason == 'account_inactive')
 
 if _original_mt5_account_id is None:
     os.environ.pop('MT5_ACCOUNT_ID', None)
