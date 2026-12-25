@@ -1022,6 +1022,16 @@ def place_swing_trade(signal: Dict, account_equity: float) -> bool:
             "type_time": mt5.ORDER_TIME_GTC,
             "type_filling": mt5.ORDER_FILLING_IOC,
         }
+        _account_gate_ok, _account_gate_reason = risk_limits.check_account_exposure(
+            mt5, symbol, direction, projection['actual_risk_percent'],
+            config.MAX_CONCURRENT_TRADES,
+            risk_limits.PLATFORM_MAX_DAILY_LOSS_PERCENT,
+            account_equity=account_equity,
+        )
+        if not _account_gate_ok:
+            logger.warning(f"[SWING ACCOUNT RISK VETO] {symbol}: {_account_gate_reason}")
+            return False
+
         # Broker-side request validation before any order is submitted.
         # The result of OrderCheck is not a guarantee that OrderSend fills.
         check = mt5.order_check(request)
