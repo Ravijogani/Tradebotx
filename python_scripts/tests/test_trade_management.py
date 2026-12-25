@@ -251,9 +251,12 @@ def t19():
     assert 'outcome.status == ExecutionStatus.REJECTED' in body, "hybrid does not isolate safe explicit rejections"
     assert 'state.execution_uncertain = True' in body, "hybrid does not latch partial/ambiguous close outcomes"
     intraday = open(_pl.Path(__file__).resolve().parent.parent / 'intraday.py', encoding='utf-8').read()
-    assert 'res_p.retcode in (mt5.TRADE_RETCODE_DONE, _done_partial)' in intraday, \
-        "intraday ignores partial-close fills"
-    assert "_filled_partial" in intraday, "intraday does not log the actual partial volume"
+    i2 = intraday.index('def close_intraday_partial_position(')
+    j2 = intraday.find('\ndef ', i2 + 10)
+    intraday_close = intraday[i2: j2 if j2 >= 0 else len(intraday)]
+    assert 'reconcile_close_order_result(' in intraday_close, "intraday partial close bypasses broker reconciliation"
+    assert 'write_execution_latch(' in intraday_close, "intraday partial close does not latch uncertain outcomes"
+    assert 'close_intraday_partial_position(pos, close_half_volume)' in intraday, "intraday manager bypasses safe partial-close path"
 check("hybrid and intraday partial closes are not blindly retried", t19)
 
 
