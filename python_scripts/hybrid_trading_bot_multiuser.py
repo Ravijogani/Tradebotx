@@ -7579,13 +7579,29 @@ def update_closed_trades():
         # absent at the broker before finalizing its trade record. Partial-close
         # deals can appear while the position is still live; they must not
         # delete the in-memory state or be mistaken for a completed trade.
-        exit_tickets = {
-            int(item.position_id) for item in deals
-            if getattr(item, "magic", None) == MAGIC_NUMBER
-            and getattr(item, "entry", 0) != 0
-            and getattr(item, "position_id", None)
-            and int(item.position_id) in state.open_positions
+        close_entries = {
+            getattr(mt5, "DEAL_ENTRY_OUT", 1),
+            getattr(mt5, "DEAL_ENTRY_OUT_BY", 3),
         }
+        # Position IDs are globally unique within an MT5 account. Restrict
+        # candidates to tickets already owned in this worker's state, then
+        # validate the exact position ID and symbol below. Do not require the
+        # closing deal's magic to match: broker/manual closes may be recorded
+        # with a different deal magic even though they close our exact ticket.
+        exit_tickets = set()
+        for item in deals:
+            try:
+                position_id = int(getattr(item, "position_id", 0) or 0)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if position_id not in state.open_positions:
+                continue
+            pos_data = state.open_positions.get(position_id) or {}
+            expected_symbol = pos_data.get("symbol")
+            if (getattr(item, "entry", None) in close_entries
+                    and expected_symbol
+                    and getattr(item, "symbol", None) == expected_symbol):
+                exit_tickets.add(position_id)
 
         for ticket in exit_tickets:
             try:
@@ -7612,10 +7628,14 @@ def update_closed_trades():
             if position_deals is None:
                 logger.warning(f"[CLOSE SYNC] Deal history for {ticket} returned None; retaining open state")
                 continue
+            pos_data = state.open_positions.get(ticket) or {}
+            expected_symbol = pos_data.get("symbol")
             closing_deals = [
                 item for item in position_deals
-                if getattr(item, "magic", None) == MAGIC_NUMBER
-                and getattr(item, "entry", 0) != 0
+                if getattr(item, "position_id", None) == ticket
+                and getattr(item, "entry", None) in close_entries
+                and expected_symbol
+                and getattr(item, "symbol", None) == expected_symbol
             ]
             if not closing_deals:
                 logger.warning(f"[CLOSE SYNC] No closing deals found for absent position {ticket}; retaining state")
