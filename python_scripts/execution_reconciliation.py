@@ -865,3 +865,74 @@ def read_strategy_exposure_snapshot(mt5_module: Any, expected_magic: int) -> Str
         True, positions=owned_positions, pending_orders=owned_orders, positions_available=True,
         reason="broker positions and pending orders read successfully",
     )
+
+
+@dataclass(frozen=True)
+class ExposureRecoveryComparison:
+    """Exact-ticket comparison of broker exposure and persisted strategy records."""
+    ok: bool
+    broker_only_positions: tuple = ()
+    persisted_only_positions: tuple = ()
+    mismatched_positions: tuple = ()
+    broker_only_orders: tuple = ()
+    persisted_only_orders: tuple = ()
+    mismatched_orders: tuple = ()
+    reason: str = ""
+
+
+def compare_strategy_exposure(snapshot: StrategyExposureSnapshot,
+                              persisted_positions, persisted_pending_orders):
+    """Compare broker exposure with persisted records by exact ticket.
+
+    Each persisted item must expose ticket, symbol and volume. This helper
+    deliberately does not match by symbol alone. It reports discrepancies;
+    callers must latch new entries and preserve broker-confirmed positions
+    for management rather than auto-closing or silently adopting mismatches.
+    """
+    if not snapshot.ok:
+        return ExposureRecoveryComparison(False, reason=snapshot.reason)
+
+    def index_records(records, label):
+        indexed = {}
+        for record in records or ():
+            ticket = _positive_int(getattr(record, "ticket", None))
+            symbol = getattr(record, "symbol", None)
+            try:
+                volume = float(getattr(record, "volume", 0.0) or 0.0)
+            except (TypeError, ValueError, OverflowError):
+                volume = 0.0
+            if not ticket or not isinstance(symbol, str) or not symbol.strip():
+                raise ValueError(f"{label} record has invalid ticket or symbol")
+            if not math.isfinite(volume) or volume <= 0:
+                raise ValueError(f"{label} record {ticket} has invalid volume")
+            if ticket in indexed:
+                raise ValueError(f"duplicate {label} ticket {ticket}")
+            indexed[ticket] = (symbol, volume)
+        return indexed
+
+    try:
+        broker_pos = index_records(snapshot.positions, "broker position")
+        saved_pos = index_records(persisted_positions, "persisted position")
+        broker_ord = index_records(snapshot.pending_orders, "broker pending order")
+        saved_ord = index_records(persisted_pending_orders, "persisted pending order")
+    except ValueError as exc:
+        return ExposureRecoveryComparison(False, reason=str(exc))
+
+    def compare(broker, saved):
+        broker_only = tuple(sorted(set(broker) - set(saved)))
+        saved_only = tuple(sorted(set(saved) - set(broker)))
+        mismatched = tuple(sorted(
+            ticket for ticket in set(broker) & set(saved)
+            if broker[ticket][0] != saved[ticket][0]
+            or abs(broker[ticket][1] - saved[ticket][1]) > 1e-8
+        ))
+        return broker_only, saved_only, mismatched
+
+    bp, sp, mp = compare(broker_pos, saved_pos)
+    bo, so, mo = compare(broker_ord, saved_ord)
+    clean = not any((bp, sp, mp, bo, so, mo))
+    return ExposureRecoveryComparison(
+        clean, bp, sp, mp, bo, so, mo,
+        "broker and persisted exposure match by exact ticket" if clean
+        else "exposure mismatch: operator reconciliation required",
+    )
