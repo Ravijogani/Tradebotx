@@ -423,75 +423,98 @@ class CapitalController:
 
 def portfolio_risk_gates_allow(symbol: str, this_trade_risk_pct: float,
                                direction: str = None) -> Tuple[bool, str]:
-    """
-    Portfolio-level risk gates the shared setup pipeline already enforces for
-    Shaakuni SSM / EMA Scalp Cross -- SymbolCorrelationTracker exposure
-    limiting, the MAX_CONCURRENT_TRADES stacking limit, and the 25%
-    total-portfolio-risk cap -- extracted here so execute_aox_layer() and
-    place_swappy_pending_order() can apply the exact same checks instead of
-    bypassing all three entirely. Same architectural gap as the ban/unban fix
-    and the CapitalController-sizing fix (both already closed for these two
-    strategies) -- this closes the last piece of the "smart pipeline vs
-    self-executing strategies" split.
+    """Apply conservative account-wide exposure gates before any new entry.
 
-    Deliberately conservative where the shared pipeline has an escape hatch:
-    the pipeline's MAX_CONCURRENT_TRADES check can be overridden by
-    cap_ctrl.allow_stacking(), but that needs an EdgeEngine regime/lifecycle
-    read that neither AOX nor Swappy compute today -- rather than fake a
-    regime value to unlock stacking, this blocks outright at the limit until
-    that's wired in too.
+    MT5 account positions and pending orders are shared by all strategy
+    workers. A worker-local state dictionary or strategy-magic filter is not
+    an account risk view. If either broker snapshot is unavailable, the gate
+    fails closed rather than interpreting an unknown book as empty.
     """
     corr_allowed, corr_reason = correlation_tracker.should_allow_trade(symbol)
     if not corr_allowed:
         return False, f"correlation ({corr_reason})"
 
-    # --- CURRENCY CONCENTRATION ---
-    # The group tracker above buckets by instrument family, which cannot see
-    # the concentration that matters most across 13 symbols: long EURUSD +
-    # long GBPUSD + long AUDUSD sits in THREE different groups (EUR_MAJOR,
-    # GBP_MAJOR, AUD_MAJOR) and passes every one of them, while being a single
-    # short-USD trade at triple size. Netting per currency catches that, and
-    # unlike a blunt "max N USD positions" rule it still permits a real hedge
-    # such as long EURUSD + long USDCHF, where USD nets to flat.
-    #
-    # direction is optional so existing callers keep working; skipped when not
-    # supplied rather than guessed, since the wrong direction would net
-    # exposure backwards and block the opposite of what it should.
-    #
-    # Open positions come from MT5, NOT from state.open_positions: that dict
-    # is shaped {ticket: {'params': {...}}} with the symbol nested inside
-    # params and no direction recorded anywhere, so reading it here would
-    # silently produce empty symbols and a gate that never fires. MT5 is also
-    # the truthful source after a restart, when state has been rebuilt.
-    # Filtered by MAGIC_NUMBER so another strategy's positions on the same
-    # account are not counted against this bot.
+    try:
+        _account_positions = mt5.positions_get()
+        if _account_positions is None:
+            return False, "account position snapshot unavailable; refusing new exposure"
+        _account_orders = mt5.orders_get()
+        if _account_orders is None:
+            return False, "account pending-order snapshot unavailable; refusing new exposure"
+        _account_positions = list(_account_positions)
+        _account_orders = list(_account_orders)
+    except Exception as exc:
+        logger.error(f"[GATE] Account exposure snapshot failed for {symbol}: {type(exc).__name__}: {exc}")
+        return False, "account exposure snapshot failed; refusing new exposure"
+
+    # Currency concentration is account-wide, not just this worker's magic.
+    # Pending orders are included when MT5 exposes a recognised direction.
     if direction:
         try:
-            _live = mt5.positions_get() or []
-            _mine = [
-                {'symbol': p.symbol,
-                 'direction': 'BUY' if p.type == mt5.POSITION_TYPE_BUY else 'SELL'}
-                for p in _live if getattr(p, 'magic', None) == MAGIC_NUMBER
+            _currency_book = [
+                {
+                    'symbol': p.symbol,
+                    'direction': 'BUY' if p.type == mt5.POSITION_TYPE_BUY else 'SELL',
+                }
+                for p in _account_positions
+                if getattr(p, 'type', None) in (
+                    getattr(mt5, 'POSITION_TYPE_BUY', object()),
+                    getattr(mt5, 'POSITION_TYPE_SELL', object()),
+                )
             ]
-            _cur_ok, _cur_why = risk_limits.check_currency_exposure(symbol, direction, _mine)
+            _buy_order_types = {
+                getattr(mt5, name) for name in (
+                    'ORDER_TYPE_BUY_LIMIT', 'ORDER_TYPE_BUY_STOP',
+                    'ORDER_TYPE_BUY_STOP_LIMIT',
+                ) if hasattr(mt5, name)
+            }
+            _sell_order_types = {
+                getattr(mt5, name) for name in (
+                    'ORDER_TYPE_SELL_LIMIT', 'ORDER_TYPE_SELL_STOP',
+                    'ORDER_TYPE_SELL_STOP_LIMIT',
+                ) if hasattr(mt5, name)
+            }
+            for _order in _account_orders:
+                _order_type = getattr(_order, 'type', None)
+                if _order_type in _buy_order_types:
+                    _currency_book.append({'symbol': _order.symbol, 'direction': 'BUY'})
+                elif _order_type in _sell_order_types:
+                    _currency_book.append({'symbol': _order.symbol, 'direction': 'SELL'})
+            _cur_ok, _cur_why = risk_limits.check_currency_exposure(
+                symbol, direction, _currency_book
+            )
             if not _cur_ok:
                 return False, f"currency exposure ({_cur_why})"
-        except Exception as e:
-            # Fail OPEN, as everywhere else in this file: a broker read error
-            # must not silently halt trading. The concurrent-trade and
-            # portfolio-risk caps below still apply.
-            logger.debug(f"[GATE] currency exposure check skipped for {symbol}: {e}")
+        except Exception as exc:
+            logger.error(f"[GATE] Currency exposure check failed for {symbol}: {type(exc).__name__}: {exc}")
+            return False, "currency exposure could not be verified; refusing new exposure"
 
-    open_count = len(state.open_positions) if hasattr(state, 'open_positions') else 0
+    # Count every broker-confirmed account position and pending order. This
+    # prevents independent strategy workers from each consuming a full
+    # per-worker concurrency allowance on the same MT5 account.
+    open_count = len(_account_positions) + len(_account_orders)
     if open_count >= config.MAX_CONCURRENT_TRADES:
-        return False, f"MAX_CONCURRENT_TRADES ({open_count}/{config.MAX_CONCURRENT_TRADES})"
+        return False, (
+            f"account MAX_CONCURRENT_TRADES ({open_count}/"
+            f"{config.MAX_CONCURRENT_TRADES}, positions + pending orders)"
+        )
 
-    # Same heuristic the shared pipeline uses: assume each already-open
-    # position is roughly BASE_RISK_PERCENT (now a correct 1.0%, not the old
-    # 10.0% bug) and add this trade's own real sized risk on top.
-    total_risk_pct = open_count * config.BASE_RISK_PERCENT + this_trade_risk_pct
-    if total_risk_pct > 25.0:
-        return False, f"portfolio risk cap ({total_risk_pct:.1f}% > 25%)"
+    # Until every engine persists exact broker-derived risk reservations, use
+    # the existing conservative per-commitment estimate across the full book.
+    # Pending orders count as committed exposure because they can activate
+    # without another strategy scan.
+    try:
+        incoming_risk = float(this_trade_risk_pct)
+        base_risk = float(config.BASE_RISK_PERCENT)
+        if (not math.isfinite(incoming_risk) or incoming_risk <= 0
+                or not math.isfinite(base_risk) or base_risk <= 0):
+            return False, "invalid risk input; refusing new exposure"
+        total_risk_pct = open_count * base_risk + incoming_risk
+        if not math.isfinite(total_risk_pct) or total_risk_pct > 25.0:
+            return False, f"account portfolio risk cap ({total_risk_pct:.1f}% > 25%)"
+    except Exception as exc:
+        logger.error(f"[GATE] Portfolio risk calculation failed: {type(exc).__name__}: {exc}")
+        return False, "account portfolio risk could not be verified; refusing new exposure"
 
     return True, ""
 
