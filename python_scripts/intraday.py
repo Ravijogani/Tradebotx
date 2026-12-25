@@ -4456,67 +4456,130 @@ def check_session_based_exits():
         state.last_session_close_check = datetime.now(timezone.utc)
 
 def update_closed_trades():
-    """Update only this strategy's closed trades in database/state."""
+    """Finalize each intraday position once, after broker-confirmed full closure.
+
+    MT5 history is account-wide and includes partial closes. Never count a
+    closing deal repeatedly or discard management state while the position
+    still exists at the broker.
+    """
     try:
         from_date = datetime.now(timezone.utc) - timedelta(hours=1)
-        deals = mt5.history_deals_get(from_date, datetime.now(timezone.utc))
-
-        if not deals:
+        recent_deals = mt5.history_deals_get(from_date, datetime.now(timezone.utc))
+        if recent_deals is None or not recent_deals:
             return
 
-        for deal in deals:
-            # Account history is shared by every worker on the same MT5
-            # login. Ignore deals owned by other strategy magic numbers.
-            if getattr(deal, "magic", None) != MAGIC_NUMBER:
+        # State ownership plus exact position_id/symbol identifies our trade.
+        # The closing deal's magic can differ for a manual close, so it is not
+        # used as the sole ownership test.
+        candidates = set()
+        for deal in recent_deals:
+            try:
+                ticket = int(getattr(deal, "position_id", 0) or 0)
+            except (TypeError, ValueError, OverflowError):
                 continue
-            if deal.entry == mt5.DEAL_ENTRY_OUT:
-                profit = deal.profit
-                state.daily_pnl += profit
-                
-                # Retrieve Account Equity for precise RR calc
-                account_info = mt5.account_info()
-                equity = account_info.equity if account_info else 10000.0
-                
-                # Update Edge Mode Engine
-                ticket = deal.position_id
-                if ticket in state.open_positions:
-                    pos_data = state.open_positions[ticket]
-                    risk_percent = state.current_risk_percent / 100.0
-                    projected_risk_amount = equity * risk_percent
-                    if projected_risk_amount <= 0: projected_risk_amount = 1.0
-                    
-                    # Edge Mode Engine updated based on portfolio RR outcome
-                    realized_rr = profit / projected_risk_amount
-                    
-                    # Update stack budget cleanup if closed
-                    if hasattr(pos_data, 'symbol') and pos_data['symbol'] in state.narrative_stacks:
-                        # Reduce consumed risk as capital is freed, limit to 0
-                        stk = state.narrative_stacks[pos_data['symbol']]
-                        stk['consumed_risk'] = max(0.0, stk['consumed_risk'] - risk_percent)
+            pos_info = state.open_positions.get(ticket)
+            if not isinstance(pos_info, dict) or ticket <= 0:
+                continue
+            if getattr(deal, "symbol", None) != pos_info.get("symbol"):
+                continue
+            if getattr(deal, "entry", None) in (
+                getattr(mt5, "DEAL_ENTRY_OUT", 1),
+                getattr(mt5, "DEAL_ENTRY_OUT_BY", 3),
+            ):
+                candidates.add(ticket)
 
-                    if profit > 0:
-                        edge_engine.update_mode("WIN", realized_rr)
-                    elif profit < 0:
-                        edge_engine.update_mode("LOSS", 0.0)
-                        
-                # Track duration
-                if ticket in state.position_open_times:
-                    open_time = state.position_open_times[ticket]
-                    close_time = datetime.fromtimestamp(deal.time, tz=timezone.utc)
-                    duration_hours = (close_time - open_time).total_seconds() / 3600
-                    state.total_position_duration_hours += duration_hours
-                    state.closed_positions_count += 1
-                    
-                    logger.info(f"[STATUS] Position closed | Duration: {duration_hours:.2f} hours | P/L: ${profit:.2f}")
-                    
-                    del state.position_open_times[ticket]
-                
-                # Clean up
-                if ticket in state.open_positions:
-                    pos_info = state.open_positions[ticket]
-                    portfolio_manager.remove_exposure(pos_info['symbol'], pos_info.get('risk_pct', 0.0))
-                    del state.open_positions[ticket]
-                
+        close_entries = {
+            getattr(mt5, "DEAL_ENTRY_OUT", 1),
+            getattr(mt5, "DEAL_ENTRY_OUT_BY", 3),
+        }
+        for ticket in candidates:
+            try:
+                live_position = mt5.positions_get(ticket=ticket)
+            except Exception as exc:
+                logger.warning(f"[CLOSE SYNC] Position #{ticket} lookup failed ({type(exc).__name__}); retaining state")
+                continue
+            if live_position is None:
+                logger.warning(f"[CLOSE SYNC] Position #{ticket} broker lookup unavailable; retaining state")
+                continue
+            if len(live_position) > 0:
+                # Partial close: the position is still live. Do not count P&L
+                # or remove exposure until the final close is confirmed.
+                continue
+
+            try:
+                position_deals = mt5.history_deals_get(position=ticket)
+            except Exception as exc:
+                logger.warning(f"[CLOSE SYNC] Deal history for #{ticket} failed ({type(exc).__name__}); retaining state")
+                continue
+            if position_deals is None:
+                logger.warning(f"[CLOSE SYNC] Deal history for #{ticket} unavailable; retaining state")
+                continue
+
+            pos_info = state.open_positions.get(ticket)
+            if not isinstance(pos_info, dict):
+                continue
+            symbol = pos_info.get("symbol")
+            closing_deals = [
+                deal for deal in position_deals
+                if getattr(deal, "position_id", None) == ticket
+                and getattr(deal, "symbol", None) == symbol
+                and getattr(deal, "entry", None) in close_entries
+            ]
+            if not closing_deals:
+                logger.warning(f"[CLOSE SYNC] No exact close deal for #{ticket}; retaining state")
+                continue
+
+            try:
+                profit = sum(float(getattr(deal, "profit", 0.0) or 0.0) for deal in closing_deals)
+                if not math.isfinite(profit):
+                    raise ValueError("non-finite realised P&L")
+                last_close = max(
+                    closing_deals,
+                    key=lambda deal: (
+                        getattr(deal, "time_msc", 0) or 0,
+                        getattr(deal, "time", 0) or 0,
+                        getattr(deal, "ticket", 0) or 0,
+                    ),
+                )
+                close_price = float(getattr(last_close, "price", 0.0) or 0.0)
+                if not math.isfinite(close_price) or close_price <= 0:
+                    raise ValueError("invalid broker close price")
+            except (TypeError, ValueError, OverflowError) as exc:
+                logger.warning(f"[CLOSE SYNC] Invalid close history for #{ticket} ({exc}); retaining state")
+                continue
+
+            # Persist the confirmed broker outcome before clearing local state.
+            db_manager.update_trade_close(ticket, close_price, profit, "Intraday_Close")
+            state.daily_pnl += profit
+
+            risk_percent = state.current_risk_percent / 100.0
+            account_info = mt5.account_info()
+            equity = account_info.equity if account_info else 0.0
+            projected_risk_amount = equity * risk_percent
+            if projected_risk_amount > 0:
+                realized_rr = profit / projected_risk_amount
+                if profit > 0:
+                    edge_engine.update_mode("WIN", realized_rr)
+                elif profit < 0:
+                    edge_engine.update_mode("LOSS", 0.0)
+
+            open_time = state.position_open_times.get(ticket)
+            if open_time:
+                close_time = datetime.fromtimestamp(
+                    getattr(last_close, "time", time.time()), tz=timezone.utc
+                )
+                duration_hours = max(0.0, (close_time - open_time).total_seconds() / 3600)
+                state.total_position_duration_hours += duration_hours
+                state.closed_positions_count += 1
+                logger.info(
+                    f"[STATUS] Position {symbol} #{ticket} fully closed | "
+                    f"Duration: {duration_hours:.2f} hours | P/L: ${profit:.2f}"
+                )
+
+            portfolio_manager.remove_exposure(symbol, pos_info.get("risk_pct", 0.0))
+            state.open_positions.pop(ticket, None)
+            state.position_open_times.pop(ticket, None)
+
     except Exception as e:
         logger.error(f"Error updating closed trades: {e}")
 
