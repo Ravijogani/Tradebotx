@@ -429,6 +429,90 @@ def test_hybrid_managed_full_exits_route_through_safe_close_helper():
     assert "mt5.order_send(" not in manage
 
 
+class FakeProtectionMT5:
+    TRADE_RETCODE_DONE = 10009
+    TRADE_RETCODE_NO_CHANGES = 10025
+    TRADE_RETCODE_REJECT = 10006
+
+    def __init__(self, positions=None, raise_positions=False):
+        self.positions = positions
+        self.raise_positions = raise_positions
+
+    def positions_get(self, ticket):
+        if self.raise_positions:
+            raise RuntimeError("position read failed")
+        return self.positions
+
+
+def _protection_position(sl=1.2, tp=1.3, ticket=200, symbol="EURUSD", magic=1234):
+    return SimpleNamespace(ticket=ticket, symbol=symbol, magic=magic, sl=sl, tp=tp)
+
+
+def test_protection_reconciliation_confirms_requested_broker_state():
+    from execution_reconciliation import reconcile_position_protection
+    outcome = reconcile_position_protection(
+        FakeProtectionMT5([_protection_position(sl=1.21, tp=1.31)]),
+        SimpleNamespace(retcode=10009), 200, "EURUSD", 1234,
+        desired_sl=1.21, desired_tp=1.31, previous_sl=1.2, previous_tp=1.3,
+    )
+    assert outcome.status == ExecutionStatus.FILLED
+
+
+def test_protection_reconciliation_confirms_no_changes_when_already_desired():
+    from execution_reconciliation import reconcile_position_protection
+    outcome = reconcile_position_protection(
+        FakeProtectionMT5([_protection_position(sl=1.2, tp=1.3)]),
+        SimpleNamespace(retcode=10025), 200, "EURUSD", 1234,
+        desired_sl=1.2, desired_tp=1.3, previous_sl=1.2, previous_tp=1.3,
+    )
+    assert outcome.status == ExecutionStatus.FILLED
+
+
+def test_protection_reconciliation_marks_ambiguous_but_unchanged_state_retryable():
+    from execution_reconciliation import reconcile_position_protection
+    outcome = reconcile_position_protection(
+        FakeProtectionMT5([_protection_position(sl=1.2, tp=1.3)]),
+        None, 200, "EURUSD", 1234,
+        desired_sl=1.21, desired_tp=1.31, previous_sl=1.2, previous_tp=1.3,
+    )
+    assert outcome.status == ExecutionStatus.NOT_APPLIED
+
+
+def test_protection_reconciliation_latches_unexpected_or_unavailable_state():
+    from execution_reconciliation import reconcile_position_protection
+    mismatch = reconcile_position_protection(
+        FakeProtectionMT5([_protection_position(sl=1.205, tp=1.3)]),
+        None, 200, "EURUSD", 1234,
+        desired_sl=1.21, desired_tp=1.31, previous_sl=1.2, previous_tp=1.3,
+    )
+    unavailable = reconcile_position_protection(
+        FakeProtectionMT5(None), None, 200, "EURUSD", 1234,
+        desired_sl=1.21, desired_tp=1.31, previous_sl=1.2, previous_tp=1.3,
+    )
+    assert mismatch.status == ExecutionStatus.UNRECONCILED
+    assert unavailable.status == ExecutionStatus.UNRECONCILED
+
+
+def test_protection_reconciliation_rejects_wrong_position_identity():
+    from execution_reconciliation import reconcile_position_protection
+    outcome = reconcile_position_protection(
+        FakeProtectionMT5([_protection_position(ticket=201)]),
+        SimpleNamespace(retcode=10009), 200, "EURUSD", 1234,
+        desired_sl=1.21, desired_tp=1.31, previous_sl=1.2, previous_tp=1.3,
+    )
+    assert outcome.status == ExecutionStatus.UNRECONCILED
+
+
+def test_protection_reconciliation_respects_explicit_broker_rejection():
+    from execution_reconciliation import reconcile_position_protection
+    outcome = reconcile_position_protection(
+        FakeProtectionMT5([_protection_position(sl=1.2, tp=1.3)]),
+        SimpleNamespace(retcode=10006), 200, "EURUSD", 1234,
+        desired_sl=1.21, desired_tp=1.31, previous_sl=1.2, previous_tp=1.3,
+    )
+    assert outcome.status == ExecutionStatus.REJECTED
+
+
 def _account_lock_process_worker(lock_root, entered, release, attempted, label, hold):
     from execution_reconciliation import account_execution_guard
     attempted.set()
