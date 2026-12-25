@@ -210,6 +210,7 @@ SET search_path = public, pg_temp
 AS $function$
 DECLARE
   v_user_id uuid := auth.uid();
+  v_account_id uuid;
   v_consumed boolean := false;
 BEGIN
   IF v_user_id IS NULL OR p_strategy_id IS NULL
@@ -218,6 +219,21 @@ BEGIN
   END IF;
 
   PERFORM pg_advisory_xact_lock(hashtextextended(v_user_id::text, 0));
+
+  -- Revalidate and lock the same primary account at token consumption. If a
+  -- primary switch won the race after reservation, this start is not sent.
+  SELECT id
+  INTO v_account_id
+  FROM public.user_mt5_accounts
+  WHERE id = p_mt5_account_id
+    AND user_id = v_user_id
+    AND is_active IS TRUE
+    AND is_primary IS TRUE
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RETURN false;
+  END IF;
 
   UPDATE public.user_strategies
   SET start_reservation_token = NULL,
