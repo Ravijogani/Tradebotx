@@ -99,7 +99,7 @@ import session_opens
 import midnight_sd
 import decision_journal as dj
 import risk_limits
-from execution_reconciliation import (ExecutionStatus, classify_market_order_result, reconcile_market_order_position, reconcile_pending_order_activation, read_execution_latch, write_execution_latch, serialized_account_execution)
+from execution_reconciliation import (ExecutionStatus, classify_market_order_result, reconcile_market_order_position, reconcile_pending_order_activation, read_execution_latch, write_execution_latch, reconcile_close_order_result, serialized_account_execution)
 import structure_tools as st
 from datetime import datetime, timezone, timedelta
 from typing import Dict, List, Optional, Tuple, Any
@@ -6525,61 +6525,96 @@ def modify_position(ticket: int, sl: float, tp: float, max_retries: int = 3) -> 
     
     return False
 
+@serialized_account_execution
 def close_partial_position(ticket: int, volume: float, max_retries: int = 3) -> bool:
-    """Close partial volume with retry logic"""
-    for attempt in range(max_retries):
+    """Close partial volume only after exact deal and remaining-volume verification."""
+    for attempt in range(max(1, int(max_retries))):
         try:
-            pos = mt5.positions_get(ticket=ticket)
-            if not pos: 
-                logger.warning(f"Position {ticket} not found")
+            positions = mt5.positions_get(ticket=ticket)
+            if positions is None or len(positions) != 1:
+                state.execution_uncertain = True
+                _reason = "position snapshot unavailable or ambiguous before partial close"
+                if not write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER,
+                                             "PARTIAL_CLOSE", _reason):
+                    raise SystemExit("Hybrid pre-close uncertainty latch persistence failed")
+                logger.critical(f"[CLOSE HALT] #{ticket}: {_reason}; new entries halted")
                 return False
-            pos = pos[0]
-            
-            # Validate volume
+            pos = positions[0]
+            if getattr(pos, "magic", None) != MAGIC_NUMBER:
+                logger.error(f"[CLOSE] Refusing partial close of position {ticket} owned by another strategy")
+                return False
+
+            try:
+                requested = float(volume)
+                prior_volume = float(pos.volume)
+            except (TypeError, ValueError, OverflowError):
+                logger.error(f"[CLOSE] Invalid partial-close volume for position {ticket}")
+                return False
             spec = get_symbol_specs(pos.symbol)
-            min_lot = spec.get('min_lot', 0.01)
-            
-            if volume < min_lot:
-                logger.warning(f"Partial volume {volume} < min lot {min_lot} for {pos.symbol}")
+            min_lot = float(spec.get('min_lot', 0.01))
+            if (not math.isfinite(requested) or requested < min_lot
+                    or not math.isfinite(prior_volume) or requested > prior_volume + 1e-9):
+                logger.warning(
+                    f"[CLOSE] Invalid partial volume {requested} for {pos.symbol} "
+                    f"(live={prior_volume}, minimum={min_lot})"
+                )
                 return False
-            
+
+            tick = mt5.symbol_info_tick(pos.symbol)
+            if tick is None:
+                logger.warning(f"[CLOSE] No quote for {pos.symbol}; partial close not sent")
+                return False
+            price = tick.bid if pos.type == mt5.POSITION_TYPE_BUY else tick.ask
+            if not math.isfinite(float(price)) or float(price) <= 0:
+                logger.warning(f"[CLOSE] Invalid quote for {pos.symbol}; partial close not sent")
+                return False
+
             request = {
-                "action": mt5.TRADE_ACTION_DEAL,
-                "position": ticket,
-                "symbol": pos.symbol,
-                "volume": volume,
-                "type": mt5.ORDER_TYPE_SELL if pos.type == 0 else mt5.ORDER_TYPE_BUY,
-                "price": mt5.symbol_info_tick(pos.symbol).bid if pos.type == 0 else mt5.symbol_info_tick(pos.symbol).ask,
-                "deviation": 20,
-                "magic": MAGIC_NUMBER,
-                "comment": "Partial_TP",
-                "type_time": mt5.ORDER_TIME_GTC,
+                "action": mt5.TRADE_ACTION_DEAL, "position": ticket,
+                "symbol": pos.symbol, "volume": requested,
+                "type": mt5.ORDER_TYPE_SELL if pos.type == mt5.POSITION_TYPE_BUY else mt5.ORDER_TYPE_BUY,
+                "price": price, "deviation": 20, "magic": MAGIC_NUMBER,
+                "comment": "Partial_TP", "type_time": mt5.ORDER_TIME_GTC,
                 "type_filling": mt5.ORDER_FILLING_IOC,
             }
             result = mt5.order_send(request)
-            
-            _done_partial = getattr(mt5, 'TRADE_RETCODE_DONE_PARTIAL', 10010)
-            if result and result.retcode in (mt5.TRADE_RETCODE_DONE, _done_partial):
-                _filled = float(getattr(result, 'volume', 0.0) or volume)
-                _status = "partially filled" if result.retcode == _done_partial else "filled"
+            outcome = reconcile_close_order_result(
+                mt5, result, int(ticket), pos.symbol, MAGIC_NUMBER, requested, prior_volume
+            )
+            if outcome.status == ExecutionStatus.FILLED:
                 logger.info(
-                    f" Partial TP {_status}: {_filled:.4f} lots of ticket {ticket} "
-                    f"(requested {volume:.4f})"
+                    f"[PARTIAL CLOSE] Broker confirmed {outcome.filled_volume:.4f} "
+                    f"lots closed on #{ticket}; remaining={outcome.remaining_volume}"
                 )
-                # A partial broker execution is still an execution. Do not retry
-                # the original close volume: that could close more than intended
-                # on the next cycle. The caller records the partial-exit event.
                 return True
-            else:
-                logger.warning(f"Partial close failed (attempt {attempt+1}/{max_retries}): {result.comment if result else 'Unknown'}")
+            if outcome.status == ExecutionStatus.REJECTED:
+                logger.warning(
+                    f"[PARTIAL CLOSE] Explicit broker rejection on #{ticket}: {outcome.reason}"
+                )
                 if attempt < max_retries - 1:
                     time.sleep(0.5)
-                    
+                    continue
+                return False
+
+            state.execution_uncertain = True
+            _saved = write_execution_latch(
+                DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, pos.symbol,
+                f"hybrid partial close requires operator review; do not retry: {outcome.reason}",
+                outcome.order_ticket, outcome.deal_ticket, outcome.filled_volume,
+            )
+            if not _saved:
+                raise SystemExit("Hybrid partial-close uncertainty latch persistence failed")
+            logger.critical(
+                f"[CLOSE HALT] #{ticket}: {outcome.reason}; remaining={outcome.remaining_volume}; "
+                "new entries halted and partial close will not be retried"
+            )
+            return False
+        except SystemExit:
+            raise
         except Exception as e:
             logger.error(f"Error closing partial position {ticket}: {e}")
-            if attempt < max_retries - 1:
-                time.sleep(0.5)
-    
+            return False
+
     return False
 
 def get_trend_confirmation(symbol, timeframe=mt5.TIMEFRAME_M15):
