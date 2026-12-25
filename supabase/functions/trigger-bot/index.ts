@@ -174,6 +174,7 @@ serve(async (req) => {
         'consume_strategy_start_reservation',
         {
           p_strategy_id: strategyId,
+          p_mt5_account_id: mt5AccountId,
           p_reservation_token: reservationToken,
         }
       );
