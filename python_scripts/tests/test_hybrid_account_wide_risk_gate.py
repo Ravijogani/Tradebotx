@@ -34,6 +34,32 @@ class HybridAccountWideRiskGateTests(unittest.TestCase):
             BODY.index("risk_limits.check_account_exposure("),
         )
 
+    def test_aox_gate_uses_final_broker_projected_layer_risk(self):
+        node = next(
+            item for item in TREE.body
+            if isinstance(item, ast.FunctionDef) and item.name == "execute_aox_layer"
+        )
+        body = ast.get_source_segment(SOURCE, node)
+        self.assertIn("_aox_projected_loss = mt5.order_calc_profit(", body)
+        self.assertIn("float(lot_size), float(price), float(sl)", body)
+        self.assertIn("_aox_actual_risk_pct", body)
+        self.assertLess(body.index("_aox_projected_loss = mt5.order_calc_profit("),
+                        body.index("portfolio_risk_gates_allow("))
+
+    def test_swappy_uses_broker_sizing_and_final_pending_order_risk(self):
+        node = next(
+            item for item in TREE.body
+            if isinstance(item, ast.FunctionDef) and item.name == "place_swappy_pending_order"
+        )
+        body = ast.get_source_segment(SOURCE, node)
+        self.assertIn("_swappy_risk_per_lot = mt5.order_calc_profit(", body)
+        self.assertIn("_swappy_projected_loss = mt5.order_calc_profit(", body)
+        self.assertIn("_swappy_actual_risk_pct", body)
+        self.assertIn("portfolio_risk_gates_allow(", body)
+        self.assertNotIn("sl_dist * 10", body)
+        self.assertLess(body.index("_swappy_projected_loss = mt5.order_calc_profit("),
+                        body.index("portfolio_risk_gates_allow("))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
