@@ -539,6 +539,24 @@ def test_intraday_partial_close_uses_shared_close_reconciliation():
     assert "close_intraday_partial_position(pos, close_half_volume)" in source
 
 
+def test_swappy_and_weekend_pending_order_cancellation_reconcile_activation_races():
+    source = (ROOT / "hybrid_trading_bot_multiuser.py").read_text(encoding="utf-8")
+    start = source.index("def order_delete_compat(")
+    end = source.find("\ndef ", start + 10)
+    cancel = source[start: end if end >= 0 else len(source)]
+    assert "reconcile_pending_order_activation(" in cancel
+    assert "close_position_safely(" in cancel
+    assert "write_execution_latch(" in cancel
+    assert "@serialized_account_execution" in source[max(0, start - 50):start]
+
+    start = source.index("def flatten_for_weekend(")
+    end = source.find("\ndef ", start + 10)
+    flatten = source[start: end if end >= 0 else len(source)]
+    assert "close_position_safely(pos, \"WeekendFlat\")" in flatten
+    assert "order_delete_compat(order.ticket)" in flatten
+    assert "positions is None" in flatten and "orders is None" in flatten
+
+
 def _account_lock_process_worker(lock_root, entered, release, attempted, label, hold):
     from execution_reconciliation import account_execution_guard
     attempted.set()
