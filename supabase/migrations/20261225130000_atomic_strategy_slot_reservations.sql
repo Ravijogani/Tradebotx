@@ -3,10 +3,14 @@
 -- by the browser, so concurrent start requests cannot oversubscribe a plan.
 
 ALTER TABLE public.user_strategies
+  ADD COLUMN IF NOT EXISTS mt5_account_id uuid,
   ADD COLUMN IF NOT EXISTS start_reservation_token uuid,
   ADD COLUMN IF NOT EXISTS start_reservation_consumed_at timestamptz;
 
-CREATE OR REPLACE FUNCTION public.reserve_strategy_slot(p_strategy_id uuid)
+CREATE OR REPLACE FUNCTION public.reserve_strategy_slot(
+  p_strategy_id uuid,
+  p_mt5_account_id uuid
+)
 RETURNS jsonb
 LANGUAGE plpgsql
 SECURITY DEFINER
@@ -16,6 +20,7 @@ DECLARE
   v_user_id uuid := auth.uid();
   v_subscription record;
   v_strategy record;
+  v_mt5_account record;
   v_existing public.user_strategies%ROWTYPE;
   v_reserved public.user_strategies%ROWTYPE;
   v_active_count integer;
@@ -26,8 +31,8 @@ BEGIN
   IF v_user_id IS NULL THEN
     RAISE EXCEPTION 'Authentication required to reserve a strategy slot';
   END IF;
-  IF p_strategy_id IS NULL THEN
-    RAISE EXCEPTION 'Strategy ID is required';
+  IF p_strategy_id IS NULL OR p_mt5_account_id IS NULL THEN
+    RAISE EXCEPTION 'Strategy ID and MT5 account ID are required';
   END IF;
 
   -- All start requests for one user serialize here, including requests for
@@ -59,6 +64,22 @@ BEGIN
   END IF;
   IF v_subscription.max_strategies IS NULL OR v_subscription.max_strategies < 0 THEN
     RAISE EXCEPTION 'Your plan has an invalid concurrent strategy limit';
+  END IF;
+
+  -- Bind the strategy reservation to the exact account selected in the
+  -- account vault. This row lock serializes a concurrent primary/deactivation
+  -- update until the reservation transaction commits.
+  SELECT id, mt5_account, mt5_server, broker_name
+  INTO v_mt5_account
+  FROM public.user_mt5_accounts
+  WHERE id = p_mt5_account_id
+    AND user_id = v_user_id
+    AND is_active IS TRUE
+    AND is_primary IS TRUE
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Selected MT5 account is not owned by you, active, and primary';
   END IF;
 
   v_plan_rank := CASE v_subscription.plan_type
@@ -135,15 +156,16 @@ BEGIN
   END IF;
 
   INSERT INTO public.user_strategies (
-    user_id, strategy_id, is_running, status, started_at,
+    user_id, strategy_id, mt5_account_id, is_running, status, started_at,
     stopped_at, bot_pid, start_reservation_token, start_reservation_consumed_at
   )
   VALUES (
-    v_user_id, p_strategy_id, false, 'starting', now(),
+    v_user_id, p_strategy_id, v_mt5_account.id, false, 'starting', now(),
     NULL, NULL, v_reservation_token, NULL
   )
   ON CONFLICT (user_id, strategy_id)
   DO UPDATE SET
+    mt5_account_id = EXCLUDED.mt5_account_id,
     is_running = false,
     status = 'starting',
     started_at = now(),
@@ -168,6 +190,7 @@ BEGIN
     'id', v_reserved.id,
     'user_id', v_reserved.user_id,
     'strategy_id', v_reserved.strategy_id,
+    'mt5_account_id', v_reserved.mt5_account_id,
     'status', v_reserved.status,
     'started_at', v_reserved.started_at,
     'reservation_token', v_reserved.start_reservation_token
@@ -177,6 +200,7 @@ $function$;
 
 CREATE OR REPLACE FUNCTION public.consume_strategy_start_reservation(
   p_strategy_id uuid,
+  p_mt5_account_id uuid,
   p_reservation_token uuid
 )
 RETURNS boolean
@@ -188,7 +212,8 @@ DECLARE
   v_user_id uuid := auth.uid();
   v_consumed boolean := false;
 BEGIN
-  IF v_user_id IS NULL OR p_strategy_id IS NULL OR p_reservation_token IS NULL THEN
+  IF v_user_id IS NULL OR p_strategy_id IS NULL
+     OR p_mt5_account_id IS NULL OR p_reservation_token IS NULL THEN
     RETURN false;
   END IF;
 
@@ -199,6 +224,7 @@ BEGIN
       start_reservation_consumed_at = now()
   WHERE user_id = v_user_id
     AND strategy_id = p_strategy_id
+    AND mt5_account_id = p_mt5_account_id
     AND start_reservation_token = p_reservation_token
     AND status = 'starting'
     AND is_running IS NOT TRUE
@@ -209,7 +235,7 @@ BEGIN
 END;
 $function$;
 
-REVOKE ALL ON FUNCTION public.reserve_strategy_slot(uuid) FROM PUBLIC, anon;
-REVOKE ALL ON FUNCTION public.consume_strategy_start_reservation(uuid, uuid) FROM PUBLIC, anon;
-GRANT EXECUTE ON FUNCTION public.reserve_strategy_slot(uuid) TO authenticated;
-GRANT EXECUTE ON FUNCTION public.consume_strategy_start_reservation(uuid, uuid) TO authenticated;
+REVOKE ALL ON FUNCTION public.reserve_strategy_slot(uuid, uuid) FROM PUBLIC, anon;
+REVOKE ALL ON FUNCTION public.consume_strategy_start_reservation(uuid, uuid, uuid) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.reserve_strategy_slot(uuid, uuid) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.consume_strategy_start_reservation(uuid, uuid, uuid) TO authenticated;
