@@ -137,7 +137,7 @@ serve(async (req) => {
     const LIGHTSAIL_BOT_MANAGER_URL = Deno.env.get('LIGHTSAIL_BOT_MANAGER_URL');
     const BOT_MANAGER_SECRET = Deno.env.get('BOT_MANAGER_SECRET');
     let managerEndpoint: string | null = null;
-    if (managerEndpoint) {
+    if (LIGHTSAIL_BOT_MANAGER_URL) {
       let parsedManagerUrl: URL;
       try {
         parsedManagerUrl = new URL(LIGHTSAIL_BOT_MANAGER_URL);
@@ -156,7 +156,7 @@ serve(async (req) => {
       if (!BOT_MANAGER_SECRET) {
         throw new Error('Bot-manager authentication secret is not configured.');
       }
-      parsedManagerUrl.pathname = `${parsedManagerUrl.pathname.replace(/\\/+$/, '')}/bot/${action}`;
+      parsedManagerUrl.pathname = `${parsedManagerUrl.pathname.replace(/\/+$/, '')}/bot/${action}`;
       managerEndpoint = parsedManagerUrl.toString();
     }
     if (action === 'start' && !managerEndpoint) {
