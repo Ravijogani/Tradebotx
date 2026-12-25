@@ -10,6 +10,9 @@ STOP = (REPO / "supabase/functions/stop-trading-bot/index.ts").read_text(encodin
 STRATEGY_UI = (REPO / "src/components/dashboard/StrategySelection.tsx").read_text(encoding="utf-8")
 RLS = (REPO / "supabase/migrations/20261225090000_plan_entitlement_hierarchy_and_expiry.sql").read_text(encoding="utf-8")
 RESERVATION = (REPO / "supabase/migrations/20261225130000_atomic_strategy_slot_reservations.sql").read_text(encoding="utf-8")
+ACCOUNT_MUTATIONS = (REPO / "supabase/migrations/20261225140000_atomic_mt5_account_mutations.sql").read_text(encoding="utf-8")
+ACCOUNT_UI = (REPO / "src/components/dashboard/MultiAccountManager.tsx").read_text(encoding="utf-8")
+ENCRYPT_ACCOUNT = (REPO / "supabase/functions/encrypt-mt5-account/index.ts").read_text(encoding="utf-8")
 UI = (REPO / "src/components/dashboard/StrategySelection.tsx").read_text(encoding="utf-8")
 
 
@@ -135,6 +138,46 @@ def test_stop_endpoint_also_requires_https_before_sending_manager_secret():
         "fetch(stopEndpoint"
     )
     assert "fetch(`${botManagerUrl}/bot/stop`" not in STOP
+
+
+def test_mt5_account_mutations_are_atomic_and_server_owned():
+    assert "user_mt5_accounts_one_active_primary_per_user" in ACCOUNT_MUTATIONS
+    assert "Duplicate active primary MT5 accounts exist" in ACCOUNT_MUTATIONS
+    assert "pg_advisory_xact_lock" in ACCOUNT_MUTATIONS
+    for fn in (
+        "create_mt5_account", "set_primary_mt5_account",
+        "set_mt5_account_active", "delete_mt5_account",
+    ):
+        assert f"FUNCTION public.{fn}" in ACCOUNT_MUTATIONS
+    assert "current_user IN ('anon', 'authenticated')" in ACCOUNT_MUTATIONS
+    assert "BEFORE INSERT OR UPDATE OR DELETE ON public.user_mt5_accounts" in ACCOUNT_MUTATIONS
+
+
+def test_account_mutations_refuse_to_deactivate_or_delete_live_strategy_accounts():
+    assert "Stop all strategies using this MT5 account before deactivating it" in ACCOUNT_MUTATIONS
+    assert "Stop all strategies using this MT5 account before deleting it" in ACCOUNT_MUTATIONS
+    assert "status IN ('starting', 'running', 'stopping', 'crashed')" in ACCOUNT_MUTATIONS
+    assert "Choose another active primary account before deactivating this account" in ACCOUNT_MUTATIONS
+    assert "Choose another active primary account before deleting this account" in ACCOUNT_MUTATIONS
+
+
+def test_mt5_account_ui_uses_atomic_mutation_rpcs():
+    assert 'supabase.rpc("set_primary_mt5_account"' in ACCOUNT_UI
+    assert 'supabase.rpc("set_mt5_account_active"' in ACCOUNT_UI
+    assert 'supabase.rpc("delete_mt5_account"' in ACCOUNT_UI
+    delete_start = ACCOUNT_UI.index("const handleDelete")
+    primary_start = ACCOUNT_UI.index("const handleSetPrimary")
+    active_start = ACCOUNT_UI.index("const toggleActive")
+    loading_start = ACCOUNT_UI.index("if (loading)")
+    assert ".delete(" not in ACCOUNT_UI[delete_start:primary_start]
+    assert ".update(" not in ACCOUNT_UI[primary_start:active_start]
+    assert ".update(" not in ACCOUNT_UI[active_start:loading_start]
+
+
+def test_encrypted_account_creation_uses_transactional_rpc():
+    assert "rpc('create_mt5_account'" in ENCRYPT_ACCOUNT
+    assert ".from('user_mt5_accounts')" not in ENCRYPT_ACCOUNT
+    assert "p_mt5_password: encryptedPassword" in ENCRYPT_ACCOUNT
 
 
 def main():
