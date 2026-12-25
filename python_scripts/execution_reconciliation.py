@@ -551,7 +551,7 @@ def read_strategy_exposure_snapshot(mt5_module: Any, expected_magic: int) -> Str
         except (TypeError, ValueError, OverflowError):
             volume = 0.0
         if not ticket or not isinstance(symbol, str) or not symbol.strip():
-            return StrategyExposureSnapshot(False, positions=owned_positions, positions_available=True,
+            return StrategyExposureSnapshot(False, positions=owned_positions,
                                             reason="strategy-owned position has invalid ticket or symbol")
         if not math.isfinite(volume) or volume <= 0:
             return StrategyExposureSnapshot(False, positions=owned_positions,
@@ -568,16 +568,16 @@ def read_strategy_exposure_snapshot(mt5_module: Any, expected_magic: int) -> Str
     try:
         orders = mt5_module.orders_get()
     except Exception as exc:
-        return StrategyExposureSnapshot(False, positions=owned_positions,
+        return StrategyExposureSnapshot(False, positions=owned_positions, positions_available=True,
                                         reason=f"orders_get failed ({type(exc).__name__})")
     if orders is None:
-        return StrategyExposureSnapshot(False, positions=owned_positions,
+        return StrategyExposureSnapshot(False, positions=owned_positions, positions_available=True,
                                         reason="orders_get returned None; pending-order state unavailable")
 
     try:
         owned_orders = tuple(o for o in orders if getattr(o, "magic", None) == expected_magic)
     except Exception as exc:
-        return StrategyExposureSnapshot(False, positions=owned_positions,
+        return StrategyExposureSnapshot(False, positions=owned_positions, positions_available=True,
                                         reason=f"broker pending orders could not be inspected ({type(exc).__name__})")
 
     seen_orders = set()
@@ -589,14 +589,14 @@ def read_strategy_exposure_snapshot(mt5_module: Any, expected_magic: int) -> Str
         except (TypeError, ValueError, OverflowError):
             volume = 0.0
         if not ticket or not isinstance(symbol, str) or not symbol.strip():
-            return StrategyExposureSnapshot(False, positions=owned_positions,
+            return StrategyExposureSnapshot(False, positions=owned_positions, positions_available=True,
                                             reason="strategy-owned pending order has invalid ticket or symbol")
         if ticket in seen_orders:
-            return StrategyExposureSnapshot(False, positions=owned_positions,
+            return StrategyExposureSnapshot(False, positions=owned_positions, positions_available=True,
                                             reason=f"duplicate strategy-owned pending order ticket {ticket}")
         seen_orders.add(ticket)
         if not math.isfinite(volume) or volume <= 0:
-            return StrategyExposureSnapshot(False, positions=owned_positions,
+            return StrategyExposureSnapshot(False, positions=owned_positions, positions_available=True,
                                             reason=f"strategy-owned pending order {ticket} has invalid volume")
 
     return StrategyExposureSnapshot(
