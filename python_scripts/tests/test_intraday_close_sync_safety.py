@@ -53,6 +53,16 @@ class IntradayCloseSyncSafetyTests(unittest.TestCase):
         analytics = self.body.index("edge_engine.update_mode(")
         self.assertLess(remove, analytics)
 
+    def test_direct_close_keeps_state_when_database_write_fails(self):
+        start = SOURCE.index("def close_position(")
+        end = SOURCE.index("\ndef recover_existing_positions", start)
+        body = SOURCE[start:end]
+        self.assertIn("if not db_manager.update_trade_close(", body)
+        failure = body.index("if not db_manager.update_trade_close(")
+        removal = body.index("state.open_positions.pop(ticket, None)")
+        self.assertLess(failure, removal)
+        self.assertIn("retaining state for reconciliation", body)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
