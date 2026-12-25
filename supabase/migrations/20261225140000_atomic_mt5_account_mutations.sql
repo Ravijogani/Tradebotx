@@ -26,6 +26,7 @@ WHERE is_active IS TRUE AND is_primary IS TRUE;
 
 
 CREATE OR REPLACE FUNCTION public.create_mt5_account(
+  p_user_id uuid,
   p_account_name text,
   p_mt5_account text,
   p_mt5_password text,
@@ -40,12 +41,15 @@ SECURITY DEFINER
 SET search_path = public, pg_temp
 AS $function$
 DECLARE
-  v_user_id uuid := auth.uid();
+  v_user_id uuid := p_user_id;
   v_make_primary boolean;
   v_account record;
 BEGIN
+  IF auth.role() <> 'service_role' THEN
+    RAISE EXCEPTION 'Account creation must be called through the secure encryption endpoint';
+  END IF;
   IF v_user_id IS NULL THEN
-    RAISE EXCEPTION 'Authentication required';
+    RAISE EXCEPTION 'User ID is required';
   END IF;
   IF NULLIF(trim(p_account_name), '') IS NULL
      OR NULLIF(trim(p_mt5_account), '') IS NULL
@@ -325,12 +329,12 @@ FOR EACH ROW
 EXECUTE FUNCTION public.protect_user_mt5_account_control_fields();
 
 
-REVOKE ALL ON FUNCTION public.create_mt5_account(text, text, text, text, text, numeric, boolean) FROM PUBLIC, anon;
+REVOKE ALL ON FUNCTION public.create_mt5_account(uuid, text, text, text, text, text, numeric, boolean) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.set_primary_mt5_account(uuid) FROM PUBLIC, anon;
 REVOKE ALL ON FUNCTION public.set_mt5_account_active(uuid, boolean) FROM PUBLIC, anon;
 REVOKE ALL ON FUNCTION public.delete_mt5_account(uuid) FROM PUBLIC, anon;
 
-GRANT EXECUTE ON FUNCTION public.create_mt5_account(text, text, text, text, text, numeric, boolean) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.create_mt5_account(uuid, text, text, text, text, text, numeric, boolean) TO service_role;
 GRANT EXECUTE ON FUNCTION public.set_primary_mt5_account(uuid) TO authenticated;
 GRANT EXECUTE ON FUNCTION public.set_mt5_account_active(uuid, boolean) TO authenticated;
 GRANT EXECUTE ON FUNCTION public.delete_mt5_account(uuid) TO authenticated;
