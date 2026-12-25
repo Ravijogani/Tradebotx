@@ -89,20 +89,17 @@ def t3():
 check("breakeven has the same tick-resolution guard", t3)
 
 def t4():
-    # Belt and braces at the MT5 boundary: "no changes" IS the desired end
-    # state, so it must not burn three retries and 1.5s of sleep.
+    # No-change is success only after the exact live broker position confirms
+    # the requested SL/TP, not merely because the retcode claims no change.
     i = SRC.find('def modify_position')
-    body = SRC[i:i + 2200]
-    assert 'TRADE_RETCODE_NO_CHANGES' in body, \
-        "a no-op modify is still treated as a failure and retried"
-    # The retcode is captured into a local once, so the COMPARISON is what to
-    # look for -- not a second mention of the MT5 constant, which does not
-    # appear again.
-    j = body.find('== _NO_CHANGES')
-    assert j > 0, "the no-changes retcode is defined but never compared against"
-    assert 'return True' in body[j:j + 300], "no-changes does not return success"
-    assert body.find('return True', j) < body.find('logger.warning', j), \
-        "no-changes still falls through to the warn-and-retry path"
+    body = SRC[i:i + 3200]
+    assert 'reconcile_position_protection(' in body, \
+        "SL/TP modifier does not verify the broker's final protection state"
+    helper_path = _pl.Path(__file__).resolve().parent.parent / 'execution_reconciliation.py'
+    helper = helper_path.read_text(encoding='utf-8')
+    assert 'TRADE_RETCODE_NO_CHANGES' in helper, "no-change retcode is not recognized by the shared verifier"
+    assert 'matches_desired' in helper, "no-change is not tied to the actual broker SL/TP values"
+    assert 'ExecutionStatus.FILLED' in body, "verified protection state is not reported as success"
 check("MT5's 'no changes' counts as success, not a retryable failure", t4)
 
 
