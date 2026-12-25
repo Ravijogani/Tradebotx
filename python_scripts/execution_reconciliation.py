@@ -520,6 +520,7 @@ class StrategyExposureSnapshot:
     ok: bool
     positions: tuple = ()
     pending_orders: tuple = ()
+    positions_available: bool = False
     reason: str = ""
 
 
@@ -550,7 +551,7 @@ def read_strategy_exposure_snapshot(mt5_module: Any, expected_magic: int) -> Str
         except (TypeError, ValueError, OverflowError):
             volume = 0.0
         if not ticket or not isinstance(symbol, str) or not symbol.strip():
-            return StrategyExposureSnapshot(False, positions=owned_positions,
+            return StrategyExposureSnapshot(False, positions=owned_positions, positions_available=True,
                                             reason="strategy-owned position has invalid ticket or symbol")
         if not math.isfinite(volume) or volume <= 0:
             return StrategyExposureSnapshot(False, positions=owned_positions,
@@ -599,6 +600,6 @@ def read_strategy_exposure_snapshot(mt5_module: Any, expected_magic: int) -> Str
                                             reason=f"strategy-owned pending order {ticket} has invalid volume")
 
     return StrategyExposureSnapshot(
-        True, positions=owned_positions, pending_orders=owned_orders,
+        True, positions=owned_positions, pending_orders=owned_orders, positions_available=True,
         reason="broker positions and pending orders read successfully",
     )
