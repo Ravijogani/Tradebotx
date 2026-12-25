@@ -24,7 +24,7 @@ class BotManagerTransportTests(unittest.TestCase):
     def test_all_requests_use_validated_endpoint_variables(self):
         self.assertIn("fetch(managerEndpoint", FILES["trigger"])
         self.assertIn("fetch(stopEndpoint", FILES["stop"])
-        self.assertIn("fetch(botManagerEndpoint", FILES["admin_stop"])
+        self.assertIn("fetch(validatedBotManagerEndpoint", FILES["admin_stop"])
         self.assertIn("fetch(healthEndpoint", FILES["health"])
 
     def test_admin_stop_uses_the_bot_managers_expected_bearer_header(self):
