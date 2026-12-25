@@ -136,12 +136,12 @@ BEGIN
     stopped_at = NULL,
     bot_pid = NULL,
     start_reservation_token = EXCLUDED.start_reservation_token
-  WHERE public.user_strategies.is_running IS NOT TRUE
-    AND COALESCE(public.user_strategies.status, '') NOT IN ('running', 'stopping')
+  WHERE user_strategies.is_running IS NOT TRUE
+    AND COALESCE(user_strategies.status, '') NOT IN ('running', 'stopping')
     AND (
-      public.user_strategies.status IS DISTINCT FROM 'starting'
-      OR public.user_strategies.started_at IS NULL
-      OR public.user_strategies.started_at <= now() - interval '2 minutes'
+      user_strategies.status IS DISTINCT FROM 'starting'
+      OR user_strategies.started_at IS NULL
+      OR user_strategies.started_at <= now() - interval '2 minutes'
     )
   RETURNING * INTO v_reserved;
 
