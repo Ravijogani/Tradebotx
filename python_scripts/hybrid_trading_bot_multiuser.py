@@ -7597,7 +7597,7 @@ def update_closed_trades():
             if position_id not in state.open_positions:
                 continue
             pos_data = state.open_positions.get(position_id) or {}
-            expected_symbol = pos_data.get("symbol")
+            expected_symbol = pos_data.get("symbol") or (pos_data.get("params") or {}).get("symbol")
             if (getattr(item, "entry", None) in close_entries
                     and expected_symbol
                     and getattr(item, "symbol", None) == expected_symbol):
@@ -7629,7 +7629,7 @@ def update_closed_trades():
                 logger.warning(f"[CLOSE SYNC] Deal history for {ticket} returned None; retaining open state")
                 continue
             pos_data = state.open_positions.get(ticket) or {}
-            expected_symbol = pos_data.get("symbol")
+            expected_symbol = pos_data.get("symbol") or (pos_data.get("params") or {}).get("symbol")
             closing_deals = [
                 item for item in position_deals
                 if getattr(item, "position_id", None) == ticket
