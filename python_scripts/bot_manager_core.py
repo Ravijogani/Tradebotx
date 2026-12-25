@@ -474,6 +474,9 @@ def build_bot_blueprint(get_secret, bot_dir: Path, build_launch_args=None):
                 return jsonify({'error': 'user_id required'}), 400
             if not strategy_id:
                 return jsonify({'error': 'strategy_id required'}), 400
+            mt5_account_id = config.get('mt5_account_id')
+            if not isinstance(mt5_account_id, str) or not mt5_account_id.strip():
+                return jsonify({'error': 'mt5_account_id required for account-bound bot start'}), 400
 
             logger.info(f"Bot start request: user={user_id} strategy={strategy_id} name={strategy_name!r}")
             logger.debug(f"Config (redacted): {json.dumps(redact_config(config))}")
