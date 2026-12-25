@@ -133,11 +133,23 @@ def test_missing_account_equity_fails_closed():
     assert not ok and "equity" in reason.lower(), reason
 
 def test_all_primary_engines_use_the_shared_account_gate():
-    for filename in (
-        "hybrid_trading_bot_multiuser.py", "intraday.py", "structural_swing_pro.py"
-    ):
+    functions = {
+        "hybrid_trading_bot_multiuser.py": "place_ai_trade",
+        "intraday.py": "place_intraday_trade",
+        "structural_swing_pro.py": "place_swing_trade",
+    }
+    for filename, function_name in functions.items():
         source = (ROOT / filename).read_text(encoding="utf-8")
-        assert "risk_limits.check_account_exposure(" in source, filename
+        tree = __import__("ast").parse(source)
+        fn = next(
+            node for node in tree.body
+            if isinstance(node, __import__("ast").FunctionDef)
+            and node.name == function_name
+        )
+        body = __import__("ast").get_source_segment(source, fn)
+        assert "risk_limits.check_account_exposure(" in body, filename
+        prefix = source[:fn.lineno - 1].rstrip()
+        assert prefix.endswith("@serialized_account_execution"), filename
     for filename in ("intraday.py", "structural_swing_pro.py"):
         source = (ROOT / filename).read_text(encoding="utf-8")
         assert "account_equity=account_equity" in source, filename
