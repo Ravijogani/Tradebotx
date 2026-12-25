@@ -175,6 +175,20 @@ def test_all_primary_engines_use_the_shared_account_gate():
         assert "account_equity=account_equity" in source, filename
 
 
+def test_intraday_rechecks_final_execution_time_risk():
+    source = (ROOT / "intraday.py").read_text(encoding="utf-8")
+    tree = __import__("ast").parse(source)
+    fn = next(
+        node for node in tree.body
+        if isinstance(node, __import__("ast").FunctionDef)
+        and node.name == "place_intraday_trade"
+    )
+    body = __import__("ast").get_source_segment(source, fn)
+    gate_at = body.index("_account_ok, _account_reason = risk_limits.check_account_exposure(")
+    assert body.index("actual_risk_percent") < gate_at
+    assert "account_equity=account_equity" in body
+
+
 if __name__ == "__main__":
     tests = [value for name, value in globals().copy().items()
              if name.startswith("test_") and callable(value)]
