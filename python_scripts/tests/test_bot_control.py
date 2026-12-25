@@ -4,6 +4,7 @@ import sys, time, os
 sys.path.insert(0, str(_SCRIPTS))
 import bot_control as bc
 
+_original_mt5_account_id = os.environ.pop('MT5_ACCOUNT_ID', None)
 passed = failed = 0
 def check(name, cond):
     global passed, failed
@@ -131,7 +132,6 @@ check("platform_settings read is cached across loops (1 fetch, not 5)", sb.calls
 
 # --- exact MT5 vault-account binding ---
 reset_cache()
-_previous_account_id = os.environ.get('MT5_ACCOUNT_ID')
 os.environ['MT5_ACCOUNT_ID'] = 'account-selected-at-start'
 sb = FakeSupabase({
     'platform_settings': [],
@@ -157,10 +157,10 @@ sb = FakeSupabase({
 check("worker and persisted MT5 account IDs match -> no stop",
       bc.check_remote_stop(sb, 'u1', 's1') is None)
 
-if _previous_account_id is None:
+if _original_mt5_account_id is None:
     os.environ.pop('MT5_ACCOUNT_ID', None)
 else:
-    os.environ['MT5_ACCOUNT_ID'] = _previous_account_id
+    os.environ['MT5_ACCOUNT_ID'] = _original_mt5_account_id
 
 _bot_control_source = (_SCRIPTS / "bot_control.py").read_text(encoding="utf-8")
 check("startup confirmation update is scoped to the same MT5 account",
