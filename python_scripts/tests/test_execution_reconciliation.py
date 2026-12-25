@@ -513,6 +513,21 @@ def test_protection_reconciliation_respects_explicit_broker_rejection():
     assert outcome.status == ExecutionStatus.REJECTED
 
 
+def test_all_integrated_sl_tp_modifiers_verify_broker_state_and_latch():
+    for filename, signature in (
+        ("hybrid_trading_bot_multiuser.py", "def modify_position("),
+        ("intraday.py", "def modify_position_sl("),
+        ("structural_swing_pro.py", "def modify_position_sl("),
+    ):
+        source = (ROOT / filename).read_text(encoding="utf-8")
+        start = source.index(signature)
+        next_def = source.find("\ndef ", start + 10)
+        body = source[start: next_def if next_def >= 0 else len(source)]
+        assert "reconcile_position_protection(" in body, filename
+        assert "write_execution_latch(" in body, filename
+        assert "@serialized_account_execution" in source[max(0, start - 50):start], filename
+
+
 def _account_lock_process_worker(lock_root, entered, release, attempted, label, hold):
     from execution_reconciliation import account_execution_guard
     attempted.set()
