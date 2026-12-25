@@ -99,6 +99,7 @@ BEGIN
       RAISE EXCEPTION 'This strategy is already running or stopping';
     END IF;
     IF v_existing.status = 'starting'
+       AND v_existing.started_at IS NOT NULL
        AND v_existing.started_at > now() - interval '2 minutes' THEN
       RAISE EXCEPTION 'This strategy is already starting; wait for startup reconciliation';
     END IF;
@@ -139,6 +140,7 @@ BEGIN
     AND public.user_strategies.status NOT IN ('running', 'stopping')
     AND (
       public.user_strategies.status IS DISTINCT FROM 'starting'
+      OR public.user_strategies.started_at IS NULL
       OR public.user_strategies.started_at <= now() - interval '2 minutes'
     )
   RETURNING * INTO v_reserved;
