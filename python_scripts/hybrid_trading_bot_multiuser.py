@@ -451,17 +451,24 @@ def portfolio_risk_gates_allow(symbol: str, this_trade_risk_pct: float,
     # Pending orders are included when MT5 exposes a recognised direction.
     if direction:
         try:
-            _currency_book = [
-                {
-                    'symbol': p.symbol,
-                    'direction': 'BUY' if p.type == mt5.POSITION_TYPE_BUY else 'SELL',
-                }
-                for p in _account_positions
-                if getattr(p, 'type', None) in (
-                    getattr(mt5, 'POSITION_TYPE_BUY', object()),
-                    getattr(mt5, 'POSITION_TYPE_SELL', object()),
-                )
-            ]
+            _currency_book = []
+            _buy_position_type = getattr(mt5, 'POSITION_TYPE_BUY', None)
+            _sell_position_type = getattr(mt5, 'POSITION_TYPE_SELL', None)
+            for _position in _account_positions:
+                _position_type = getattr(_position, 'type', None)
+                if _position_type == _buy_position_type:
+                    _position_direction = 'BUY'
+                elif _position_type == _sell_position_type:
+                    _position_direction = 'SELL'
+                else:
+                    return False, "unknown account position direction; refusing new exposure"
+                _position_symbol = getattr(_position, 'symbol', None)
+                if not _position_symbol:
+                    return False, "account position symbol unavailable; refusing new exposure"
+                _currency_book.append({
+                    'symbol': _position_symbol, 'direction': _position_direction,
+                })
+
             _buy_order_types = {
                 getattr(mt5, name) for name in (
                     'ORDER_TYPE_BUY_LIMIT', 'ORDER_TYPE_BUY_STOP',
@@ -476,10 +483,15 @@ def portfolio_risk_gates_allow(symbol: str, this_trade_risk_pct: float,
             }
             for _order in _account_orders:
                 _order_type = getattr(_order, 'type', None)
+                _order_symbol = getattr(_order, 'symbol', None)
+                if not _order_symbol:
+                    return False, "pending-order symbol unavailable; refusing new exposure"
                 if _order_type in _buy_order_types:
-                    _currency_book.append({'symbol': _order.symbol, 'direction': 'BUY'})
+                    _currency_book.append({'symbol': _order_symbol, 'direction': 'BUY'})
                 elif _order_type in _sell_order_types:
-                    _currency_book.append({'symbol': _order.symbol, 'direction': 'SELL'})
+                    _currency_book.append({'symbol': _order_symbol, 'direction': 'SELL'})
+                else:
+                    return False, "unknown pending-order direction; refusing new exposure"
             _cur_ok, _cur_why = risk_limits.check_currency_exposure(
                 symbol, direction, _currency_book
             )
