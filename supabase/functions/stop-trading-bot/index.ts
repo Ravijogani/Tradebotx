@@ -64,9 +64,35 @@ serve(async (req) => {
       });
     }
 
+    let stopEndpoint: string;
+    try {
+      const parsedManagerUrl = new URL(botManagerUrl);
+      if (
+        parsedManagerUrl.protocol !== 'https:' ||
+        parsedManagerUrl.username ||
+        parsedManagerUrl.password ||
+        parsedManagerUrl.search ||
+        parsedManagerUrl.hash
+      ) {
+        throw new Error('Bot-manager URL must be HTTPS and must not contain embedded credentials, query strings or fragments.');
+      }
+      parsedManagerUrl.pathname = `${parsedManagerUrl.pathname.replace(/\\/+$/, '')}/bot/stop`;
+      stopEndpoint = parsedManagerUrl.toString();
+    } catch (urlError) {
+      const detail = urlError instanceof Error ? urlError.message : String(urlError);
+      console.error('Refusing insecure bot-manager stop transport:', detail);
+      return new Response(JSON.stringify({
+        success: false,
+        error: 'Bot manager URL is invalid or not HTTPS. No stop secret was sent and dashboard status was not changed.',
+      }), {
+        status: 503,
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+      });
+    }
+
     let remoteStopConfirmed = false;
     try {
-      const stopResponse = await fetch(`${botManagerUrl}/bot/stop`, {
+      const stopResponse = await fetch(stopEndpoint, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
