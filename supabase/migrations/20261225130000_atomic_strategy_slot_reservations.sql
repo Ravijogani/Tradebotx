@@ -139,7 +139,7 @@ BEGIN
     AND strategy_id <> p_strategy_id
     AND (
       is_running IS TRUE
-      OR status IN ('running', 'stopping')
+      OR status IN ('running', 'stopping', 'crashed')
       OR (
         status = 'starting'
         AND (
