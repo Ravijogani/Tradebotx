@@ -186,7 +186,7 @@ serve(async (req) => {
     // Send command to AWS Lightsail bot manager
     if (managerEndpoint) {
       try {
-        console.log(`Attempting HTTP to ${LIGHTSAIL_BOT_MANAGER_URL}/bot/${action}`);
+        console.log(`Attempting HTTPS to ${managerEndpoint}`);
         console.log(`Bot manager auth: ${BOT_MANAGER_SECRET ? 'configured' : 'missing'}`);
         
         // Add timeout to prevent edge function from hanging
