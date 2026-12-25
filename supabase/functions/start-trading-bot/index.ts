@@ -171,24 +171,14 @@ serve(async (req) => {
     });
 
     if (triggerError) {
-      console.error('Failed to trigger bot:', triggerError);
+      console.error('Bot trigger returned an error; preserving the start reservation for reconciliation:', triggerError);
 
-      // The start row was created before contacting the worker. Roll it back
-      // when the worker rejects/fails so the UI cannot show a permanent
-      // "starting" bot that never had a process.
-      await serviceClient
-        .from('user_strategies')
-        .update({
-          is_running: false,
-          status: 'stopped',
-          bot_pid: null,
-          start_reservation_token: null,
-          start_reservation_consumed_at: null,
-          stopped_at: new Date().toISOString(),
-        })
-        .eq('id', userStrategy.id)
-        .eq('user_id', user.id);
-
+      // Do not blindly mark this start as stopped. The trigger may have
+      // consumed the one-time token and the worker may have received the
+      // command even if the response was lost. A consumed reservation blocks
+      // duplicate dispatch until a worker heartbeat or operator reconciliation
+      // changes the state. If validation failed before token consumption, the
+      // unconsumed reservation can be safely retried after its short timeout.
       // Try to get the actual error message from trigger-bot response
       let errorMessage = 'Failed to start bot on remote server';
       try {
