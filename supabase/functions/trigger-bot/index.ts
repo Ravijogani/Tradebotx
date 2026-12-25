@@ -136,8 +136,31 @@ serve(async (req) => {
     // available for a safe retry rather than marking the start uncertain.
     const LIGHTSAIL_BOT_MANAGER_URL = Deno.env.get('LIGHTSAIL_BOT_MANAGER_URL');
     const BOT_MANAGER_SECRET = Deno.env.get('BOT_MANAGER_SECRET');
-    if (action === 'start' && (!LIGHTSAIL_BOT_MANAGER_URL || !BOT_MANAGER_SECRET)) {
-      throw new Error('Secure bot-manager HTTP connection is not configured. Start was not dispatched.');
+    let managerEndpoint: string | null = null;
+    if (managerEndpoint) {
+      let parsedManagerUrl: URL;
+      try {
+        parsedManagerUrl = new URL(LIGHTSAIL_BOT_MANAGER_URL);
+      } catch {
+        throw new Error('Bot-manager URL is invalid; refusing to send credentials or control secrets.');
+      }
+      if (
+        parsedManagerUrl.protocol !== 'https:' ||
+        parsedManagerUrl.username ||
+        parsedManagerUrl.password ||
+        parsedManagerUrl.search ||
+        parsedManagerUrl.hash
+      ) {
+        throw new Error('Bot-manager URL must be HTTPS and must not contain embedded credentials, query strings or fragments.');
+      }
+      if (!BOT_MANAGER_SECRET) {
+        throw new Error('Bot-manager authentication secret is not configured.');
+      }
+      parsedManagerUrl.pathname = `${parsedManagerUrl.pathname.replace(/\\/+$/, '')}/bot/${action}`;
+      managerEndpoint = parsedManagerUrl.toString();
+    }
+    if (action === 'start' && !managerEndpoint) {
+      throw new Error('Secure bot-manager HTTPS connection is not configured. Start was not dispatched.');
     }
 
     // A start command must consume the one-time reservation created by
@@ -171,7 +194,7 @@ serve(async (req) => {
         const timeoutId = setTimeout(() => controller.abort(), 8000); // 8 second timeout
         
         try {
-          const response = await fetch(`${LIGHTSAIL_BOT_MANAGER_URL}/bot/${action}`, {
+          const response = await fetch(managerEndpoint, {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
