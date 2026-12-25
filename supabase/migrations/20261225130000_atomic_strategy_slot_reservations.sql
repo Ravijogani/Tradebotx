@@ -81,7 +81,7 @@ BEGIN
   IF v_strategy_rank < 0 OR v_strategy_rank > v_plan_rank THEN
     RAISE EXCEPTION 'This strategy is not included in your current plan';
   END IF;
-  IF v_strategy.python_script_path NOT IN (
+  IF v_strategy.python_script_path IS NULL OR v_strategy.python_script_path NOT IN (
     'hybrid_trading_bot_multiuser.py', 'intraday.py', 'structural_swing_pro.py'
   ) THEN
     RAISE EXCEPTION 'This strategy has no valid MT5 engine mapping';
@@ -137,7 +137,7 @@ BEGIN
     bot_pid = NULL,
     start_reservation_token = EXCLUDED.start_reservation_token
   WHERE public.user_strategies.is_running IS NOT TRUE
-    AND public.user_strategies.status NOT IN ('running', 'stopping')
+    AND COALESCE(public.user_strategies.status, '') NOT IN ('running', 'stopping')
     AND (
       public.user_strategies.status IS DISTINCT FROM 'starting'
       OR public.user_strategies.started_at IS NULL
