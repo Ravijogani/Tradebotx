@@ -42,10 +42,20 @@ serve(async (req) => {
 
     console.log(`Encrypting MT5 password for account ${accountData.mt5_account}`);
 
+    // Only this trusted Edge Function may call the account-creation RPC:
+    // browsers never receive the service-role key and cannot store plaintext
+    // passwords by calling the RPC directly.
+    const serviceClient = createClient(
+      Deno.env.get('SUPABASE_URL') ?? '',
+      Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? ''
+    );
+
     // Create the vault record and choose its primary status in one
-    // database transaction. The RPC derives the owner from auth.uid() and
-    // serializes account creation with primary-account switches and bot starts.
-    const { data, error } = await supabaseClient.rpc('create_mt5_account', {
+    // database transaction. The verified user ID is supplied by this
+    // authenticated Edge Function, and account mutations share the same lock
+    // as strategy starts.
+    const { data, error } = await serviceClient.rpc('create_mt5_account', {
+      p_user_id: user.id,
       p_account_name: accountData.account_name,
       p_mt5_account: accountData.mt5_account,
       p_mt5_password: encryptedPassword,
