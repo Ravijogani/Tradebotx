@@ -84,11 +84,17 @@ def test_strategy_start_uses_database_owned_atomic_slot_reservation():
     assert "p.max_strategies" in RESERVATION
     assert "subscription_ends_at" in RESERVATION
     assert "trial_ends_at" in RESERVATION
+    assert "p_mt5_account_id: mt5AccountId" in START
+    assert "mt5_account_id uuid" in RESERVATION
+    assert "public.user_mt5_accounts" in RESERVATION
+    assert "is_primary IS TRUE" in RESERVATION
+    assert "is_active IS TRUE" in RESERVATION
 
 
 def test_trigger_requires_single_use_start_reservation():
     assert "reservationToken" in TRIGGER
     assert "consume_strategy_start_reservation" in TRIGGER
+    assert "p_mt5_account_id: mt5AccountId" in TRIGGER
     assert "reservationConsumed !== true" in TRIGGER
     assert "start_reservation_token" in RESERVATION
     assert "start_reservation_consumed_at" in RESERVATION
