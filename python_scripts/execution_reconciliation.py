@@ -25,6 +25,7 @@ class ExecutionStatus(str, Enum):
     REJECTED = "REJECTED"
     UNKNOWN = "UNKNOWN"
     UNRECONCILED = "UNRECONCILED"
+    NOT_APPLIED = "NOT_APPLIED"
 
 
 @dataclass(frozen=True)
@@ -374,6 +375,114 @@ def reconcile_close_order_result(
         fill_price=getattr(deal, "price", None),
         reason="close deal and remaining broker position reconciled",
         remaining_volume=expected_remaining,
+    )
+
+
+def reconcile_position_protection(
+    mt5_module: Any,
+    result: Any,
+    position_ticket: int,
+    expected_symbol: str,
+    expected_magic: int,
+    desired_sl: float,
+    desired_tp: float,
+    previous_sl: Optional[float] = None,
+    previous_tp: Optional[float] = None,
+    tolerance: float = 1e-6,
+) -> ExecutionOutcome:
+    """Verify SL/TP against the exact live broker position after a modify request.
+
+    A requested state is successful only when MT5 reports it on the exact
+    ticket. An ambiguous response is retryable only when a fresh broker read
+    proves both protection values remain exactly at the pre-request state.
+    Every other discrepancy is unresolved and must be latched by the caller.
+    """
+    ticket = _positive_int(position_ticket)
+    try:
+        desired = (float(desired_sl), float(desired_tp))
+        prior = (
+            None if previous_sl is None else float(previous_sl),
+            None if previous_tp is None else float(previous_tp),
+        )
+        tol = float(tolerance)
+    except (TypeError, ValueError, OverflowError):
+        return ExecutionOutcome(
+            ExecutionStatus.UNRECONCILED, position_ticket=ticket,
+            reason="invalid requested or previous SL/TP values",
+        )
+    if (
+        not ticket or not expected_symbol or not math.isfinite(tol) or tol < 0
+        or any(not math.isfinite(v) or v < 0 for v in desired)
+        or any(v is not None and (not math.isfinite(v) or v < 0) for v in prior)
+    ):
+        return ExecutionOutcome(
+            ExecutionStatus.UNRECONCILED, position_ticket=ticket,
+            reason="invalid position identity or protection values",
+        )
+
+    try:
+        positions = mt5_module.positions_get(ticket=ticket)
+    except Exception as exc:
+        return ExecutionOutcome(
+            ExecutionStatus.UNRECONCILED, position_ticket=ticket,
+            reason=f"protection verification lookup failed ({type(exc).__name__})",
+        )
+    if positions is None or len(positions) != 1:
+        return ExecutionOutcome(
+            ExecutionStatus.UNRECONCILED, position_ticket=ticket,
+            reason="protection verification position is unavailable or ambiguous",
+        )
+    live = positions[0]
+    if (
+        _positive_int(getattr(live, "ticket", None)) != ticket
+        or getattr(live, "symbol", None) != expected_symbol
+        or getattr(live, "magic", None) != expected_magic
+    ):
+        return ExecutionOutcome(
+            ExecutionStatus.UNRECONCILED, position_ticket=ticket,
+            reason="protection verification position identity mismatch",
+        )
+    try:
+        actual = (float(getattr(live, "sl", 0.0) or 0.0),
+                  float(getattr(live, "tp", 0.0) or 0.0))
+    except (TypeError, ValueError, OverflowError):
+        actual = (float("nan"), float("nan"))
+    if any(not math.isfinite(v) or v < 0 for v in actual):
+        return ExecutionOutcome(
+            ExecutionStatus.UNRECONCILED, position_ticket=ticket,
+            reason="broker returned invalid live SL/TP values",
+        )
+
+    matches_desired = all(abs(a - d) <= tol for a, d in zip(actual, desired))
+    if matches_desired:
+        return ExecutionOutcome(
+            ExecutionStatus.FILLED, position_ticket=ticket,
+            reason="broker-confirmed SL/TP state matches requested protection",
+        )
+
+    matches_previous = (
+        prior[0] is not None and prior[1] is not None
+        and all(abs(a - p) <= tol for a, p in zip(actual, prior))
+    )
+    retcode = getattr(result, "retcode", None) if result is not None else None
+    rejected = getattr(mt5_module, "TRADE_RETCODE_REJECT", 10006)
+    if retcode == rejected:
+        return ExecutionOutcome(
+            ExecutionStatus.REJECTED, position_ticket=ticket,
+            reason="broker explicitly rejected SL/TP modification; previous protection remains",
+        )
+    done_codes = {
+        getattr(mt5_module, "TRADE_RETCODE_DONE", 10009),
+        getattr(mt5_module, "TRADE_RETCODE_NO_CHANGES", 10025),
+    }
+    if matches_previous and retcode not in done_codes:
+        return ExecutionOutcome(
+            ExecutionStatus.NOT_APPLIED, position_ticket=ticket,
+            reason="broker confirms requested SL/TP was not applied; retry is safe",
+        )
+    return ExecutionOutcome(
+        ExecutionStatus.UNRECONCILED, position_ticket=ticket,
+        reason="live broker SL/TP matches neither requested nor known previous protection",
     )
 
 
