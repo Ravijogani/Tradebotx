@@ -4232,20 +4232,15 @@ def close_position(position):
 def recover_existing_positions():
     """Recover only from a complete broker snapshot; never treat None as empty."""
     snapshot = read_strategy_exposure_snapshot(mt5, MAGIC_NUMBER)
-    if not snapshot.ok:
+    recovery_halt = not snapshot.ok
+    if recovery_halt:
         state.execution_uncertain = True
-        saved = write_execution_latch(
-            DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, "STARTUP_RECOVERY",
-            snapshot.reason,
-        )
-        if not saved:
+        if not write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER,
+                                     "STARTUP_RECOVERY", snapshot.reason):
             raise SystemExit("Intraday startup recovery latch persistence failed")
         logger.critical(f"[RECOVERY HALT] {snapshot.reason}; new entries disabled")
-        return False
-
     positions = snapshot.positions
     pending_orders = snapshot.pending_orders
-    recovery_halt = False
     if pending_orders:
         recovery_halt = True
         state.execution_uncertain = True
@@ -4256,7 +4251,10 @@ def recover_existing_positions():
         logger.critical(f"[RECOVERY HALT] {reason}; new entries disabled")
 
     if not positions:
-        logger.info("[RECOVERY] Broker confirms no strategy-owned open positions")
+        if snapshot.positions_available:
+            logger.info("[RECOVERY] Broker confirms no strategy-owned open positions")
+        else:
+            logger.critical("[RECOVERY] Broker position state unavailable; no recovery assumptions made")
         return not recovery_halt
 
     logger.info(f"[RECOVERY] Recovering {len(positions)} broker-confirmed position(s)")
