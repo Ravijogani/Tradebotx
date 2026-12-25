@@ -6617,6 +6617,94 @@ def close_partial_position(ticket: int, volume: float, max_retries: int = 3) -> 
 
     return False
 
+
+@serialized_account_execution
+def close_position_safely(position, comment: str) -> bool:
+    """Close a strategy position only after exact broker deal reconciliation."""
+    ticket = int(position.ticket)
+    symbol = str(position.symbol)
+    try:
+        live_positions = mt5.positions_get(ticket=ticket)
+    except Exception as exc:
+        live_positions = None
+        reason = f"pre-close broker lookup failed ({type(exc).__name__})"
+    else:
+        reason = "pre-close broker lookup returned None"
+    if live_positions is None:
+        state.execution_uncertain = True
+        if not write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER,
+                                     symbol, reason):
+            raise SystemExit("Hybrid close preflight latch persistence failed")
+        logger.critical(f"[CLOSE HALT] #{ticket}: {reason}; new entries halted")
+        return False
+    if len(live_positions) == 0:
+        logger.info(f"[CLOSE] #{ticket} is already absent at broker; close history sync will reconcile it")
+        return False
+    if len(live_positions) != 1:
+        reason = f"pre-close lookup returned {len(live_positions)} positions for ticket {ticket}"
+        state.execution_uncertain = True
+        if not write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, symbol, reason):
+            raise SystemExit("Hybrid close ambiguity latch persistence failed")
+        logger.critical(f"[CLOSE HALT] {reason}; new entries halted")
+        return False
+
+    live = live_positions[0]
+    if getattr(live, "magic", None) != MAGIC_NUMBER or live.symbol != symbol:
+        logger.error(f"[CLOSE] Refusing position {ticket}: broker identity no longer matches this strategy")
+        return False
+    try:
+        prior_volume = float(live.volume)
+    except (TypeError, ValueError, OverflowError):
+        prior_volume = 0.0
+    if not math.isfinite(prior_volume) or prior_volume <= 0:
+        reason = f"invalid live volume for close position {ticket}"
+        state.execution_uncertain = True
+        if not write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, symbol, reason):
+            raise SystemExit("Hybrid close volume latch persistence failed")
+        return False
+
+    tick = mt5.symbol_info_tick(symbol)
+    if tick is None:
+        logger.warning(f"[CLOSE] No quote for {symbol}; close not submitted")
+        return False
+    price = tick.bid if live.type == mt5.POSITION_TYPE_BUY else tick.ask
+    if not math.isfinite(float(price)) or float(price) <= 0:
+        logger.warning(f"[CLOSE] Invalid quote for {symbol}; close not submitted")
+        return False
+
+    request = {
+        "action": mt5.TRADE_ACTION_DEAL, "position": ticket, "symbol": symbol,
+        "volume": prior_volume,
+        "type": mt5.ORDER_TYPE_SELL if live.type == mt5.POSITION_TYPE_BUY else mt5.ORDER_TYPE_BUY,
+        "price": price, "deviation": 20, "magic": MAGIC_NUMBER,
+        "comment": str(comment)[:31], "type_time": mt5.ORDER_TIME_GTC,
+        "type_filling": mt5.ORDER_FILLING_IOC,
+    }
+    result = mt5.order_send(request)
+    outcome = reconcile_close_order_result(
+        mt5, result, ticket, symbol, MAGIC_NUMBER, prior_volume, prior_volume
+    )
+    if outcome.status == ExecutionStatus.REJECTED:
+        logger.error(f"[CLOSE] Broker rejected {symbol} #{ticket}: {outcome.reason}")
+        return False
+    if outcome.status == ExecutionStatus.FILLED:
+        logger.info(f"[CLOSE] Broker-confirmed {comment} close: {symbol} #{ticket}")
+        return True
+
+    state.execution_uncertain = True
+    _saved = write_execution_latch(
+        DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, symbol,
+        f"hybrid {comment} close unresolved; do not retry: {outcome.reason}",
+        outcome.order_ticket, outcome.deal_ticket, outcome.filled_volume,
+    )
+    if not _saved:
+        raise SystemExit("Hybrid close uncertainty latch persistence failed")
+    logger.critical(
+        f"[CLOSE HALT] {symbol} #{ticket}: {outcome.reason}; "
+        f"remaining={outcome.remaining_volume}; new entries halted"
+    )
+    return False
+
 def get_trend_confirmation(symbol, timeframe=mt5.TIMEFRAME_M15):
     """
     Checks if price is above/below the 50 EMA to confirm momentum.
@@ -6944,17 +7032,7 @@ def manage_all_positions():
             if exit_decision != "HOLD":
                 if exit_decision == "EXIT":
                     logger.info(f" [EXIT ENGINE] Hard Exit {symbol} #{ticket} (score={edge_score:.1f}, held {duration_mins:.1f}m)")
-                    tick_now = mt5.symbol_info_tick(symbol)
-                    if tick_now:
-                        mt5.order_send({
-                            "action": mt5.TRADE_ACTION_DEAL, "position": ticket,
-                            "symbol": symbol, "volume": current_volume,
-                            "type": mt5.ORDER_TYPE_SELL if pos.type == 0 else mt5.ORDER_TYPE_BUY,
-                            "price": tick_now.bid if pos.type == 0 else tick_now.ask,
-                            "deviation": 20, "magic": MAGIC_NUMBER,
-                            "comment": f"ExitEng_Exit",
-                            "type_time": mt5.ORDER_TIME_GTC, "type_filling": mt5.ORDER_FILLING_IOC
-                        })
+                    close_position_safely(pos, "ExitEng_Exit")
                 elif exit_decision in ("PARTIAL", "SCALE_OUT") and config.ENABLE_PARTIAL_TP:
                     # DEAD-CONFIG FIX: ENABLE_PARTIAL_TP previously gated nothing --
                     # this action fired regardless of the flag. Also now uses the
@@ -7032,17 +7110,7 @@ def manage_all_positions():
 
             elif decision == "EXIT":
                 logger.info(f" [DECISION V2] Emergency Exit {symbol} #{ticket}")
-                tick_now2 = mt5.symbol_info_tick(symbol)
-                if tick_now2:
-                    mt5.order_send({
-                        "action": mt5.TRADE_ACTION_DEAL, "position": ticket,
-                        "symbol": symbol, "volume": current_volume,
-                        "type": mt5.ORDER_TYPE_SELL if pos.type == 0 else mt5.ORDER_TYPE_BUY,
-                        "price": tick_now2.bid if pos.type == 0 else tick_now2.ask,
-                        "deviation": 20, "magic": MAGIC_NUMBER,
-                        "comment": "DecEngV2_Exit",
-                        "type_time": mt5.ORDER_TIME_GTC, "type_filling": mt5.ORDER_FILLING_IOC
-                    })
+                close_position_safely(pos, "DecEngV2_Exit")
                 continue
 
             elif decision == "TIGHTEN":
