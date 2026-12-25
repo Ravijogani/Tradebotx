@@ -36,6 +36,7 @@ class ExecutionOutcome:
     filled_volume: float = 0.0
     fill_price: Optional[float] = None
     reason: str = ""
+    remaining_volume: Optional[float] = None
 
 
 def _positive_int(value: Any) -> Optional[int]:
@@ -372,6 +373,7 @@ def reconcile_close_order_result(
         deal_ticket=deal_ticket, position_ticket=ticket, filled_volume=filled,
         fill_price=getattr(deal, "price", None),
         reason="close deal and remaining broker position reconciled",
+        remaining_volume=expected_remaining,
     )
 
 
