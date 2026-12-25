@@ -104,6 +104,16 @@ def test_start_does_not_clear_reservation_on_ambiguous_trigger_failure():
         "consume_strategy_start_reservation"
     )
 
+def test_worker_transport_requires_https_before_any_secret_is_sent():
+    assert "parsedManagerUrl.protocol !== 'https:'" in TRIGGER
+    assert "parsedManagerUrl.username" in TRIGGER
+    assert "parsedManagerUrl.password" in TRIGGER
+    assert "fetch(managerEndpoint" in TRIGGER
+    assert TRIGGER.index("parsedManagerUrl.protocol !== 'https:'") < TRIGGER.index(
+        "consume_strategy_start_reservation"
+    )
+    assert "fetch(`${LIGHTSAIL_BOT_MANAGER_URL}/bot/${action}`" not in TRIGGER
+
 
 def main():
     tests = [value for name, value in globals().items()
