@@ -495,3 +495,157 @@ def check_currency_exposure(symbol: str, direction: str,
             f"{symbol} {direction} is the same macro bet as positions already open"
         )
     return True, "currency exposure within limits"
+
+
+def check_account_exposure(
+    mt5_module: Any,
+    symbol: str,
+    direction: str,
+    incoming_risk_percent: float,
+    max_concurrent_trades: int,
+    max_total_risk_percent: float = PLATFORM_MAX_DAILY_LOSS_PERCENT,
+) -> Tuple[bool, str]:
+    """Validate a proposed entry against the complete broker account book.
+
+    Existing position and pending-order risk is recalculated from each
+    broker-confirmed entry, stop, volume and contract calculation. Unknown
+    snapshots, missing stops, unknown order direction or unavailable contract
+    calculations fail closed. Pending orders count because they can activate
+    without another strategy decision.
+    """
+    try:
+        incoming = float(incoming_risk_percent)
+        total_cap = float(max_total_risk_percent)
+        max_count = int(max_concurrent_trades)
+        if (not math.isfinite(incoming) or incoming <= 0
+                or not math.isfinite(total_cap) or total_cap <= 0
+                or max_count <= 0 or not symbol or str(direction).upper() not in ("BUY", "SELL")):
+            return False, "invalid account exposure gate inputs"
+
+        positions = mt5_module.positions_get()
+        if positions is None:
+            return False, "account position snapshot unavailable"
+        orders = mt5_module.orders_get()
+        if orders is None:
+            return False, "account pending-order snapshot unavailable"
+        positions, orders = list(positions), list(orders)
+        committed_count = len(positions) + len(orders)
+        if committed_count >= max_count:
+            return False, (
+                f"account concurrent exposure limit reached "
+                f"({committed_count}/{max_count}, positions + pending orders)"
+            )
+
+        account = mt5_module.account_info()
+        try:
+            equity = float(getattr(account, "equity", 0.0) or 0.0)
+        except (TypeError, ValueError, OverflowError):
+            equity = 0.0
+        if not math.isfinite(equity) or equity <= 0:
+            return False, "valid account equity unavailable for exposure calculation"
+
+        buy_position = getattr(mt5_module, "POSITION_TYPE_BUY", None)
+        sell_position = getattr(mt5_module, "POSITION_TYPE_SELL", None)
+        buy_order_types = {
+            getattr(mt5_module, name) for name in (
+                "ORDER_TYPE_BUY_LIMIT", "ORDER_TYPE_BUY_STOP", "ORDER_TYPE_BUY_STOP_LIMIT",
+            ) if hasattr(mt5_module, name)
+        }
+        sell_order_types = {
+            getattr(mt5_module, name) for name in (
+                "ORDER_TYPE_SELL_LIMIT", "ORDER_TYPE_SELL_STOP", "ORDER_TYPE_SELL_STOP_LIMIT",
+            ) if hasattr(mt5_module, name)
+        }
+
+        currency_book = []
+        total_existing_risk = 0.0
+
+        def add_committed(symbol_value: Any, side: str, volume_value: Any,
+                          entry_value: Any, stop_value: Any) -> Optional[str]:
+            nonlocal total_existing_risk
+            instrument = str(symbol_value or "").strip()
+            try:
+                volume = float(volume_value)
+                entry = float(entry_value)
+                stop = float(stop_value)
+            except (TypeError, ValueError, OverflowError):
+                return "invalid broker exposure values"
+            if (not instrument or not all(math.isfinite(v) for v in (volume, entry, stop))
+                    or volume <= 0 or entry <= 0 or stop <= 0):
+                return f"{instrument or 'unknown symbol'} has missing/invalid volume, entry or stop"
+            if (side == "BUY" and stop >= entry) or (side == "SELL" and stop <= entry):
+                # A stop beyond entry may be a profitable stop, but we still
+                # need broker P/L to prove that. Do not guess from price alone.
+                pass
+            order_type = getattr(mt5_module, "ORDER_TYPE_BUY" if side == "BUY" else "ORDER_TYPE_SELL", None)
+            if order_type is None:
+                return "MT5 market-side constants unavailable"
+            try:
+                projected = mt5_module.order_calc_profit(order_type, instrument, volume, entry, stop)
+                if projected is None:
+                    return f"broker risk calculation unavailable for {instrument}"
+                projected = float(projected)
+            except Exception:
+                return f"broker risk calculation failed for {instrument}"
+            if not math.isfinite(projected):
+                return f"broker risk calculation invalid for {instrument}"
+            total_existing_risk += max(0.0, -projected)
+            currency_book.append({"symbol": instrument, "direction": side})
+            return None
+
+        for position in positions:
+            ptype = getattr(position, "type", None)
+            if ptype == buy_position:
+                side = "BUY"
+            elif ptype == sell_position:
+                side = "SELL"
+            else:
+                return False, "unknown account position direction"
+            problem = add_committed(
+                getattr(position, "symbol", None), side,
+                getattr(position, "volume", None),
+                getattr(position, "price_open", None),
+                getattr(position, "sl", None),
+            )
+            if problem:
+                return False, problem
+
+        for order in orders:
+            otype = getattr(order, "type", None)
+            if otype in buy_order_types:
+                side = "BUY"
+            elif otype in sell_order_types:
+                side = "SELL"
+            else:
+                return False, "unknown account pending-order direction"
+            volume = getattr(order, "volume_current", None)
+            if volume is None or float(volume or 0.0) <= 0:
+                volume = getattr(order, "volume_initial", None)
+            problem = add_committed(
+                getattr(order, "symbol", None), side, volume,
+                getattr(order, "price_open", None),
+                getattr(order, "sl", None),
+            )
+            if problem:
+                return False, problem
+
+        currency_ok, currency_reason = check_currency_exposure(
+            symbol, str(direction).upper(), currency_book
+        )
+        if not currency_ok:
+            return False, currency_reason
+
+        existing_risk_percent = total_existing_risk / equity * 100.0
+        combined_risk_percent = existing_risk_percent + incoming
+        if (not math.isfinite(combined_risk_percent)
+                or combined_risk_percent > total_cap + 1e-9):
+            return False, (
+                f"account open-risk budget exceeded "
+                f"({combined_risk_percent:.2f}% > {total_cap:.2f}%)"
+            )
+        return True, (
+            f"account exposure verified: {committed_count} committed, "
+            f"{combined_risk_percent:.2f}% projected open risk"
+        )
+    except Exception as exc:
+        return False, f"account exposure verification failed: {type(exc).__name__}"
