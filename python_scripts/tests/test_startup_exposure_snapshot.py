@@ -56,6 +56,13 @@ class StartupExposureSnapshotTests(unittest.TestCase):
                 self.assertFalse(result.ok)
                 self.assertIn(reason, result.reason)
 
+    def test_positions_remain_available_when_pending_order_query_fails(self):
+        client = SnapshotMT5([pos()], None)
+        result = read_strategy_exposure_snapshot(client, 77)
+        self.assertFalse(result.ok)
+        self.assertTrue(result.positions_available)
+        self.assertEqual([p.ticket for p in result.positions], [10])
+
     def test_snapshot_filters_positions_and_orders_by_strategy_magic(self):
         result = read_strategy_exposure_snapshot(
             SnapshotMT5([pos(), pos(ticket=11, magic=88)], [order(), order(ticket=21, magic=88)]),
