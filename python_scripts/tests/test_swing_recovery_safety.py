@@ -18,7 +18,9 @@ class SwingRecoverySafetyTests(unittest.TestCase):
     def test_missing_position_snapshot_never_marks_positions_closed(self):
         self.assertIn("if live_positions is None:", SOURCE)
         self.assertIn("retaining open state", SOURCE)
-        self.assertIn("live_tickets = {p.ticket for p in live_positions", SOURCE)
+        self.assertIn("live_tickets = {", SOURCE)
+        self.assertIn('if getattr(p, "magic", None) == MAGIC_NUMBER', SOURCE)
+        self.assertIn("closed_tickets = [t for t in list(state.open_positions.keys()) if t not in live_tickets]", SOURCE)
 
 
 if __name__ == "__main__":
