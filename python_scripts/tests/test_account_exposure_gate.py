@@ -110,11 +110,25 @@ def test_pending_order_risk_is_included_in_account_budget():
 
 def test_currency_concentration_includes_other_workers_positions():
     positions = [
-        position("EURUSD", "BUY", volume=0.001, entry=1.1, stop=1.09),
-        position("GBPUSD", "BUY", volume=0.001, entry=1.3, stop=1.29),
+        position("EURUSD", "BUY", volume=0.2, entry=1.1, stop=1.09),
+        position("GBPUSD", "BUY", volume=0.2, entry=1.3, stop=1.29),
     ]
     ok, reason = gate(FakeMT5(positions=positions), symbol="AUDUSD", direction="BUY")
     assert not ok and "USD" in reason, reason
+
+
+def test_currency_concentration_is_weighted_by_actual_stop_risk():
+    # Tiny tickets each carry only 0.01% account risk; they must not be
+    # treated as full 1.0-unit positions in the currency concentration cap.
+    positions = [
+        position("EURUSD", "BUY", volume=0.001, entry=1.1, stop=1.09),
+        position("GBPUSD", "BUY", volume=0.001, entry=1.3, stop=1.29),
+    ]
+    ok, reason = gate(
+        FakeMT5(positions=positions), symbol="AUDUSD",
+        direction="BUY", incoming=0.5, cap=5.0
+    )
+    assert ok, reason
 
 
 def test_unknown_position_or_order_direction_fails_closed():
