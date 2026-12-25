@@ -460,8 +460,14 @@ def net_currency_exposure(positions: Iterable[Dict[str, Any]]) -> Dict[str, floa
     """
     net: Dict[str, float] = {}
     for p in positions:
+        risk_value = p.get('risk', 1.0)
+        if risk_value is None:
+            risk_value = 1.0
+        risk_value = float(risk_value)
+        if not math.isfinite(risk_value) or risk_value < 0:
+            raise ValueError("currency exposure risk must be finite and non-negative")
         for cur, amt in position_exposure(
-            p.get('symbol', ''), p.get('direction', 'BUY'), float(p.get('risk', 1.0) or 1.0)
+            p.get('symbol', ''), p.get('direction', 'BUY'), risk_value
         ).items():
             net[cur] = net.get(cur, 0.0) + amt
     return net
