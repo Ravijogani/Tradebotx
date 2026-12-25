@@ -246,9 +246,10 @@ def t19():
     assert i > 0, "hybrid partial-close function not found"
     j = SRC.find('\ndef ', i + 5)
     body = SRC[i:j]
-    assert 'TRADE_RETCODE_DONE_PARTIAL' in body, "hybrid ignores partial-close fills"
-    assert 'result.retcode in (mt5.TRADE_RETCODE_DONE, _done_partial)' in body, \
-        "hybrid does not classify partial fill as an executed close"
+    assert 'reconcile_close_order_result(' in body, "hybrid partial close bypasses broker reconciliation"
+    assert 'outcome.status == ExecutionStatus.FILLED' in body, "hybrid does not distinguish a confirmed requested close"
+    assert 'outcome.status == ExecutionStatus.REJECTED' in body, "hybrid does not isolate safe explicit rejections"
+    assert 'state.execution_uncertain = True' in body, "hybrid does not latch partial/ambiguous close outcomes"
     intraday = open(_pl.Path(__file__).resolve().parent.parent / 'intraday.py', encoding='utf-8').read()
     assert 'res_p.retcode in (mt5.TRADE_RETCODE_DONE, _done_partial)' in intraday, \
         "intraday ignores partial-close fills"
