@@ -29,7 +29,8 @@ SRC = open(_pl.Path(__file__).resolve().parent.parent /
 
 # ---------- the guard that failed ----------
 def t1():
-    assert '_pending_orders = mt5.orders_get() or []' in SRC, "pending orders never read"
+    assert '_pending_orders = mt5.orders_get()' in SRC, "pending orders never read"
+    assert '_pending_orders = mt5.orders_get() or []' not in SRC, "unavailable book must not become empty"
     assert '_committed_symbols' in SRC and '_committed_count' in SRC
 check("the scan loop now reads pending orders", t1)
 
@@ -94,10 +95,9 @@ def t7b():
     assert i > 0, "scan loop does not read the order book"
     window = SRC[i - 200:i + 600]
     assert 'try:' in SRC[i - 200:i], "the scan-loop read is not guarded"
-    j = window.find('cannot read pending orders')
-    assert j > 0, "no handler for an unreadable book in the scan loop"
-    assert 'continue' in window[j:j + 300], \
-        "must skip the cycle, not fall through with an empty pending list"
+    assert '_pending_orders is None' in window, "None result is not handled as unknown"
+    assert 'write_execution_latch(' in window, "unavailable order book is not durably latched"
+    assert 'continue' in window, "must skip the cycle, not fall through with an empty pending list"
 check("scan-loop order-book read fails CLOSED (skips the cycle)", t7b)
 
 # ---------- the dashboard lie ----------
