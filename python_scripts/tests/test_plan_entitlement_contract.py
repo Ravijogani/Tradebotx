@@ -6,6 +6,7 @@ REPO = ROOT.parent
 ACCESS = (REPO / "supabase/functions/_shared/plan-access.ts").read_text(encoding="utf-8")
 START = (REPO / "supabase/functions/start-trading-bot/index.ts").read_text(encoding="utf-8")
 TRIGGER = (REPO / "supabase/functions/trigger-bot/index.ts").read_text(encoding="utf-8")
+STOP = (REPO / "supabase/functions/stop-trading-bot/index.ts").read_text(encoding="utf-8")
 STRATEGY_UI = (REPO / "src/components/dashboard/StrategySelection.tsx").read_text(encoding="utf-8")
 RLS = (REPO / "supabase/migrations/20261225090000_plan_entitlement_hierarchy_and_expiry.sql").read_text(encoding="utf-8")
 RESERVATION = (REPO / "supabase/migrations/20261225130000_atomic_strategy_slot_reservations.sql").read_text(encoding="utf-8")
@@ -111,6 +112,16 @@ def test_worker_transport_requires_https_before_any_secret_is_sent():
         "consume_strategy_start_reservation"
     )
     assert "fetch(`${LIGHTSAIL_BOT_MANAGER_URL}/bot/${action}`" not in TRIGGER
+
+def test_stop_endpoint_also_requires_https_before_sending_manager_secret():
+    assert "parsedManagerUrl.protocol !== 'https:'" in STOP
+    assert "parsedManagerUrl.username" in STOP
+    assert "parsedManagerUrl.password" in STOP
+    assert "fetch(stopEndpoint" in STOP
+    assert STOP.index("parsedManagerUrl.protocol !== 'https:'") < STOP.index(
+        "fetch(stopEndpoint"
+    )
+    assert "fetch(`${botManagerUrl}/bot/stop`" not in STOP
 
 
 def main():
