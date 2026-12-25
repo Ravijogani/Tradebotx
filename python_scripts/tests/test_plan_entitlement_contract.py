@@ -35,8 +35,11 @@ def test_plan_hierarchy_and_strategy_engine_allowlist_are_explicit():
 
 def test_concurrent_strategy_limit_is_checked_server_side():
     assert '.from("user_strategies")' in ACCESS
-    assert '.or("is_running.eq.true,status.in.(starting,running,stopping)")' in ACCESS
-    assert 'count ?? 0' in ACCESS
+    assert 'start_reservation_token' in ACCESS
+    assert 'start_reservation_consumed_at' in ACCESS
+    assert 'activeCount >= maxStrategies' in ACCESS
+    assert "pg_advisory_xact_lock" in RESERVATION
+    assert "start_reservation_consumed_at IS NOT NULL" in RESERVATION
 
 
 def test_rls_policy_inherits_lower_tier_strategy_catalogue_and_checks_expiry():
