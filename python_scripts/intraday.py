@@ -4332,14 +4332,20 @@ def close_position(position):
 
         close_price = float(outcome.fill_price or price)
         logger.info(f"[OK] Broker-confirmed close: {symbol} | Ticket: {ticket}")
+        # Broker close is confirmed, but retain local state if the DB write
+        # fails. The periodic close-history reconciler will retry persistence;
+        # this prevents losing the trade record after a transient DB outage.
+        if not db_manager.update_trade_close(int(ticket), close_price, profit, "Intraday_Close"):
+            logger.error(f"[CLOSE] Broker closed {symbol} #{ticket}, but DB persistence failed; retaining state for reconciliation")
+            return False
         _pi = state.open_positions.get(ticket)
         if _pi:
             _attribute_and_log_exit(int(ticket), _pi, close_price, profit)
-        db_manager.update_trade_close(int(ticket), close_price, profit, "Intraday_Close")
-        if ticket in state.open_positions:
-            pos_info = state.open_positions[ticket]
-            portfolio_manager.remove_exposure(symbol, pos_info.get('risk_pct', 0.0))
-            del state.open_positions[ticket]
+            try:
+                portfolio_manager.remove_exposure(symbol, _pi.get('risk_pct', 0.0))
+            except Exception as cleanup_error:
+                logger.warning(f"[CLOSE] Exposure cleanup failed for #{ticket}: {type(cleanup_error).__name__}")
+            state.open_positions.pop(ticket, None)
         state.position_open_times.pop(ticket, None)
         return True
     except Exception as e:
