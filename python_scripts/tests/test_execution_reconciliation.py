@@ -546,6 +546,8 @@ def test_swappy_and_weekend_pending_order_cancellation_reconcile_activation_race
     cancel = source[start: end if end >= 0 else len(source)]
     assert "reconcile_pending_order_activation(" in cancel
     assert "close_position_safely(" in cancel
+    assert "close_if_activated: bool = False" in cancel
+    assert "retain strategy state for watcher reconciliation" in cancel
     assert "write_execution_latch(" in cancel
     assert "@serialized_account_execution" in source[max(0, start - 50):start]
 
@@ -553,7 +555,7 @@ def test_swappy_and_weekend_pending_order_cancellation_reconcile_activation_race
     end = source.find("\ndef ", start + 10)
     flatten = source[start: end if end >= 0 else len(source)]
     assert "close_position_safely(pos, \"WeekendFlat\")" in flatten
-    assert "order_delete_compat(order.ticket)" in flatten
+    assert "order_delete_compat(order.ticket, close_if_activated=True)" in flatten
     assert "positions is None" in flatten and "orders is None" in flatten
 
 
