@@ -12947,8 +12947,29 @@ def ai_trading_session():
             
             # logger.debug(f" [LOOP] Processing {len(actual_symbols)} symbols...")
             
-            open_positions = mt5.positions_get()
-            my_bot_positions = [p for p in open_positions if p.magic == MAGIC_NUMBER] if open_positions else []
+            try:
+                open_positions = mt5.positions_get()
+            except Exception as _position_error:
+                open_positions = None
+                _position_read_reason = f"positions_get failed ({type(_position_error).__name__})"
+            else:
+                _position_read_reason = "positions_get returned None"
+
+            if open_positions is None:
+                state.execution_uncertain = True
+                if not write_execution_latch(
+                    DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER,
+                    "RUNTIME_EXPOSURE", _position_read_reason
+                ):
+                    raise SystemExit("Hybrid runtime position exposure latch persistence failed")
+                logger.critical(f"[EXPOSURE HALT] {_position_read_reason}; skipping entry scan")
+                time.sleep(5)
+                continue
+
+            my_bot_positions = [
+                p for p in open_positions
+                if getattr(p, "magic", None) == MAGIC_NUMBER
+            ]
 
             # PENDING ORDERS COUNT AS COMMITTED RISK.
             #
@@ -12970,11 +12991,23 @@ def ai_trading_session():
             # cycle instead -- one missed scan costs nothing, one missed
             # pending order cost 22.50 on a 150.00 account.
             try:
-                _pending_orders = mt5.orders_get() or []
+                _pending_orders = mt5.orders_get()
             except Exception as _oe:
-                logger.warning(f"[EXPOSURE] cannot read pending orders ({_oe}) "
-                               f"-- skipping this scan rather than trading blind")
-                time.sleep(5); continue
+                _pending_orders = None
+                _pending_read_reason = f"orders_get failed ({type(_oe).__name__})"
+            else:
+                _pending_read_reason = "orders_get returned None"
+
+            if _pending_orders is None:
+                state.execution_uncertain = True
+                if not write_execution_latch(
+                    DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER,
+                    "RUNTIME_PENDING_ORDERS", _pending_read_reason
+                ):
+                    raise SystemExit("Hybrid runtime pending-order latch persistence failed")
+                logger.critical(f"[EXPOSURE HALT] {_pending_read_reason}; skipping entry scan")
+                time.sleep(5)
+                continue
             my_bot_pending = [o for o in _pending_orders
                               if getattr(o, 'magic', None) == MAGIC_NUMBER]
             _committed_symbols = ({p.symbol for p in my_bot_positions}
