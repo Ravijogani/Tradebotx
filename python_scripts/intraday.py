@@ -3756,8 +3756,9 @@ def manage_intraday_positions():
         ticket = pos.ticket
         symbol = pos.symbol
         
-        # Skip if not our magic number
-        if hasattr(pos, 'magic') and pos.magic != MAGIC_NUMBER:
+        # MT5 positions belong to the whole account. Missing magic identity
+        # is not permission to manage a position owned by another worker.
+        if getattr(pos, 'magic', None) != MAGIC_NUMBER:
             continue
         
         # Get position info from state
@@ -4954,8 +4955,32 @@ def intraday_trading_session():
                 _t4.Thread(target=sync_active_positions_to_db, daemon=True).start()
 
             # 8. Trade Entry Logic -- KILL ZONE GATE
-            open_positions = mt5.positions_get()
-            current_open_count = len(open_positions) if open_positions else 0
+            try:
+                open_positions = mt5.positions_get()
+            except Exception as exc:
+                open_positions = None
+                _position_read_reason = f"runtime positions_get failed ({type(exc).__name__})"
+            else:
+                _position_read_reason = "runtime positions_get returned None"
+
+            if open_positions is None:
+                state.execution_uncertain = True
+                if not write_execution_latch(
+                    DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER,
+                    "RUNTIME_EXPOSURE", _position_read_reason
+                ):
+                    raise SystemExit("Intraday runtime exposure latch persistence failed")
+                logger.critical(f"[ENTRY HALT] {_position_read_reason}; new entries disabled")
+                time.sleep(5)
+                continue
+
+            # This worker's strategy limit and stacking logic must not consume
+            # or act on positions belonging to another strategy on the account.
+            open_positions = [
+                position for position in open_positions
+                if getattr(position, "magic", None) == MAGIC_NUMBER
+            ]
+            current_open_count = len(open_positions)
 
             # Rollover blackout: 21:30-23:00 UTC (US close + spread spikes)
             _ru_h = datetime.now(timezone.utc).hour
