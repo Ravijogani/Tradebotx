@@ -178,10 +178,15 @@ def test_mt5_account_ui_uses_atomic_mutation_rpcs():
     assert ".update(" not in ACCOUNT_UI[active_start:loading_start]
 
 
-def test_encrypted_account_creation_uses_transactional_rpc():
-    assert "rpc('create_mt5_account'" in ENCRYPT_ACCOUNT
+def test_encrypted_account_creation_uses_service_role_transactional_rpc():
+    assert "serviceClient.rpc('create_mt5_account'" in ENCRYPT_ACCOUNT
+    assert "SUPABASE_SERVICE_ROLE_KEY" in ENCRYPT_ACCOUNT
+    assert "p_user_id: user.id" in ENCRYPT_ACCOUNT
     assert ".from('user_mt5_accounts')" not in ENCRYPT_ACCOUNT
     assert "p_mt5_password: encryptedPassword" in ENCRYPT_ACCOUNT
+    assert "auth.role() <> 'service_role'" in ACCOUNT_MUTATIONS
+    assert "GRANT EXECUTE ON FUNCTION public.create_mt5_account(uuid, text, text, text, text, text, numeric, boolean) TO service_role" in ACCOUNT_MUTATIONS
+    assert "FROM PUBLIC, anon, authenticated" in ACCOUNT_MUTATIONS
 
 
 def main():
