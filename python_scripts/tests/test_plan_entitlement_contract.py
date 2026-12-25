@@ -8,6 +8,7 @@ START = (REPO / "supabase/functions/start-trading-bot/index.ts").read_text(encod
 TRIGGER = (REPO / "supabase/functions/trigger-bot/index.ts").read_text(encoding="utf-8")
 STRATEGY_UI = (REPO / "src/components/dashboard/StrategySelection.tsx").read_text(encoding="utf-8")
 RLS = (REPO / "supabase/migrations/20261225090000_plan_entitlement_hierarchy_and_expiry.sql").read_text(encoding="utf-8")
+RESERVATION = (REPO / "supabase/migrations/20261225130000_atomic_strategy_slot_reservations.sql").read_text(encoding="utf-8")
 UI = (REPO / "src/components/dashboard/StrategySelection.tsx").read_text(encoding="utf-8")
 
 
@@ -63,6 +64,28 @@ def test_duplicate_start_requests_are_blocked_and_transitional_states_are_visibl
     assert "isStrategyBusy" in STRATEGY_UI
     assert '"stopping"' in STRATEGY_UI
     assert "Starting" in STRATEGY_UI
+
+
+def test_strategy_start_uses_database_owned_atomic_slot_reservation():
+    assert "reserve_strategy_slot" in START
+    assert "reservation_token" in START
+    assert "reserve_strategy_slot" in RESERVATION
+    assert "pg_advisory_xact_lock" in RESERVATION
+    assert "count(*)" in RESERVATION
+    assert "status IN ('starting', 'running', 'stopping')" in RESERVATION
+    assert "p.max_strategies" in RESERVATION
+    assert "subscription_ends_at" in RESERVATION
+    assert "trial_ends_at" in RESERVATION
+
+
+def test_trigger_requires_single_use_start_reservation():
+    assert "reservationToken" in TRIGGER
+    assert "consume_strategy_start_reservation" in TRIGGER
+    assert "reservationConsumed !== true" in TRIGGER
+    assert "start_reservation_token" in RESERVATION
+    assert "start_reservation_token = p_reservation_token" in RESERVATION
+    assert "REVOKE ALL ON FUNCTION public.reserve_strategy_slot(uuid) FROM PUBLIC, anon" in RESERVATION
+    assert "GRANT EXECUTE ON FUNCTION public.reserve_strategy_slot(uuid) TO authenticated" in RESERVATION
 
 
 def main():
