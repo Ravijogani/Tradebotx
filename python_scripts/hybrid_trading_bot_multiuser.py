@@ -7489,16 +7489,70 @@ def update_closed_trades():
         deals = mt5.history_deals_get(from_date, datetime.now(timezone.utc))
         if not deals: return
         
-        for deal in deals:
-            if deal.magic != MAGIC_NUMBER or deal.entry == 0:
+        # Group candidate exit tickets, then confirm each position is truly
+        # absent at the broker before finalizing its trade record. Partial-close
+        # deals can appear while the position is still live; they must not
+        # delete the in-memory state or be mistaken for a completed trade.
+        exit_tickets = {
+            int(item.position_id) for item in deals
+            if getattr(item, "magic", None) == MAGIC_NUMBER
+            and getattr(item, "entry", 0) != 0
+            and getattr(item, "position_id", None)
+            and int(item.position_id) in state.open_positions
+        }
+
+        for ticket in exit_tickets:
+            try:
+                live_position = mt5.positions_get(ticket=ticket)
+            except Exception as _position_error:
+                logger.warning(
+                    f"[CLOSE SYNC] Position {ticket} lookup failed "
+                    f"({_position_error}); retaining open state"
+                )
                 continue
-            
-            ticket = deal.position_id
-            
-            if ticket in state.open_positions:
-                profit = deal.profit
-                pos_data  = state.open_positions[ticket]
-                symbol    = deal.symbol
+            if live_position is None or len(live_position) > 0:
+                # None is an unavailable broker read; a non-empty result means
+                # this was only a partial close and the position remains open.
+                continue
+
+            try:
+                position_deals = mt5.history_deals_get(position=ticket)
+            except Exception as _history_error:
+                logger.warning(
+                    f"[CLOSE SYNC] Deal history for {ticket} unavailable "
+                    f"({_history_error}); retaining open state"
+                )
+                continue
+            if position_deals is None:
+                logger.warning(f"[CLOSE SYNC] Deal history for {ticket} returned None; retaining open state")
+                continue
+            closing_deals = [
+                item for item in position_deals
+                if getattr(item, "magic", None) == MAGIC_NUMBER
+                and getattr(item, "entry", 0) != 0
+            ]
+            if not closing_deals:
+                logger.warning(f"[CLOSE SYNC] No closing deals found for absent position {ticket}; retaining state")
+                continue
+            deal = max(
+                closing_deals,
+                key=lambda item: (
+                    getattr(item, "time_msc", 0) or 0,
+                    getattr(item, "time", 0) or 0,
+                    getattr(item, "ticket", 0) or 0,
+                ),
+            )
+            try:
+                profit = sum(float(getattr(item, "profit", 0.0) or 0.0) for item in closing_deals)
+            except (TypeError, ValueError, OverflowError):
+                logger.warning(f"[CLOSE SYNC] Invalid realized P&L for position {ticket}; retaining state")
+                continue
+            if not math.isfinite(profit):
+                logger.warning(f"[CLOSE SYNC] Non-finite realized P&L for position {ticket}; retaining state")
+                continue
+            pos_data = state.open_positions.get(ticket)
+            if pos_data is not None:
+                symbol = deal.symbol
                 direction = 'BUY' if deal.type == mt5.ORDER_TYPE_BUY else 'SELL'
 
                 # Smart exit_reason: check ACTUAL close price vs SL/TP levels
