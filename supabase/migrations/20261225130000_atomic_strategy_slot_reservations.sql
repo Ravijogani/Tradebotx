@@ -117,7 +117,16 @@ BEGIN
     AND strategy_id <> p_strategy_id
     AND (
       is_running IS TRUE
-      OR status IN ('starting', 'running', 'stopping')
+      OR status IN ('running', 'stopping')
+      OR (
+        status = 'starting'
+        AND (
+          start_reservation_consumed_at IS NOT NULL
+          OR start_reservation_token IS NULL
+          OR started_at IS NULL
+          OR started_at > now() - interval '2 minutes'
+        )
+      )
     );
 
   IF v_active_count >= v_subscription.max_strategies THEN
