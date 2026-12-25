@@ -1547,10 +1547,11 @@ def recover_existing_positions() -> bool:
 
 
 def sync_closed_trades() -> None:
-    """Catch positions that closed (SL/TP hit) since the last check --
-    MT5 doesn't push a notification, so tickets we were tracking that are
-    no longer in positions_get() are treated as closed and reconciled
-    against the deal history."""
+    """Finalize only after broker history confirms this strategy's close deal.
+
+    A temporary history/API failure or delayed deal visibility must not erase
+    the in-memory position record or write a fabricated zero-P&L close.
+    """
     if not state.open_positions:
         return
     try:
@@ -1561,25 +1562,49 @@ def sync_closed_trades() -> None:
     if live_positions is None:
         logger.warning("[SYNC] MT5 positions unavailable; retaining open state")
         return
-    live_tickets = {p.ticket for p in live_positions if p.magic == MAGIC_NUMBER}
+    live_tickets = {
+        p.ticket for p in live_positions
+        if getattr(p, "magic", None) == MAGIC_NUMBER
+    }
     closed_tickets = [t for t in list(state.open_positions.keys()) if t not in live_tickets]
+    close_entries = {
+        getattr(mt5, "DEAL_ENTRY_OUT", 1),
+        getattr(mt5, "DEAL_ENTRY_OUT_BY", 3),
+    }
     for ticket in closed_tickets:
         try:
             deals = mt5.history_deals_get(position=ticket)
-            profit = sum(d.profit for d in deals) if deals else 0.0
-            close_price = deals[-1].price if deals else 0.0
+            if deals is None:
+                logger.warning(f"[SYNC] Close history unavailable for #{ticket}; retaining state")
+                continue
+            matching_closes = [
+                deal for deal in deals
+                if getattr(deal, "position_id", None) == ticket
+                and getattr(deal, "magic", None) == MAGIC_NUMBER
+                and getattr(deal, "entry", None) in close_entries
+            ]
+            if not matching_closes:
+                logger.warning(f"[SYNC] No confirmed strategy close deal for #{ticket}; retaining state")
+                continue
+
+            profit = sum(float(getattr(deal, "profit", 0.0) or 0.0) for deal in matching_closes)
+            last_close = max(matching_closes, key=lambda deal: getattr(deal, "time_msc", getattr(deal, "time", 0)))
+            close_price = float(getattr(last_close, "price", 0.0) or 0.0)
+            if not math.isfinite(profit) or not math.isfinite(close_price) or close_price <= 0:
+                logger.error(f"[SYNC] Invalid close history for #{ticket}; retaining state")
+                continue
+
             logger.info(f"[SYNC] Ticket {ticket} closed externally (SL/TP) | P&L: ${profit:.2f}")
             _pi = state.open_positions.get(ticket)
             if _pi:
                 _attribute_and_log_exit(ticket, _pi, close_price, profit)
             db_manager.update_trade_close(ticket, close_price, profit)
             state.daily_pnl += profit
-        except Exception as e:
-            logger.error(f"[SYNC ERROR] ticket {ticket}: {e}")
-        finally:
             state.open_positions.pop(ticket, None)
             state.position_open_times.pop(ticket, None)
             state.be_moved.discard(ticket)
+        except Exception as e:
+            logger.error(f"[SYNC ERROR] ticket {ticket}: {e}; retaining state for retry")
 
 
 def initialize_mt5() -> bool:
