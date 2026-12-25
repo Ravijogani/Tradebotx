@@ -89,6 +89,9 @@ def test_strategy_start_uses_database_owned_atomic_slot_reservation():
     assert "public.user_mt5_accounts" in RESERVATION
     assert "is_primary IS TRUE" in RESERVATION
     assert "is_active IS TRUE" in RESERVATION
+    assert "protect_user_strategy_reservation_fields" in RESERVATION
+    assert "current_user IN ('anon', 'authenticated')" in RESERVATION
+    assert "CREATE TRIGGER protect_user_strategy_reservation_fields" in RESERVATION
     assert RESERVATION.count("FOR UPDATE") >= 3
     assert "IF NOT FOUND THEN\n    RETURN false;" in RESERVATION
 
