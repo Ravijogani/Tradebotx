@@ -108,7 +108,7 @@ export async function assertStrategyAccess(
     if (countError) throw new Error("Unable to verify active strategy limit: " + countError.message);
     const staleStartCutoff = now - 120_000;
     const activeCount = (strategyStates ?? []).filter((row) => {
-      if (row.is_running || row.status === "running" || row.status === "stopping") return true;
+      if (row.is_running || row.status === "running" || row.status === "stopping" || row.status === "crashed") return true;
       if (row.status !== "starting") return false;
       // A consumed reservation may already have reached the worker, so keep
       // counting it until heartbeat/operator reconciliation changes status.
