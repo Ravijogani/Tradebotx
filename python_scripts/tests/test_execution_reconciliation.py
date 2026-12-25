@@ -746,3 +746,53 @@ if __name__ == "__main__":
             print("FAIL:", test.__name__, repr(exc))
     print(f"\n{len(tests) - len(failures)} passed, {len(failures)} failed")
     raise SystemExit(bool(failures))
+
+
+def test_recovery_comparison_detects_broker_only_and_persisted_only_positions():
+    from execution_reconciliation import (
+        read_strategy_exposure_snapshot, compare_strategy_exposure,
+    )
+    broker = SimpleNamespace(ticket=101, symbol="EURUSD", magic=1234, volume=0.10)
+    pending = SimpleNamespace(ticket=201, symbol="GBPUSD", magic=1234, volume=0.20)
+    snapshot = read_strategy_exposure_snapshot(
+        FakeExposureMT5(positions=[broker], orders=[pending]), 1234
+    )
+    saved = SimpleNamespace(ticket=102, symbol="USDJPY", volume=0.15)
+    saved_order = SimpleNamespace(ticket=202, symbol="AUDUSD", volume=0.05)
+    result = compare_strategy_exposure(snapshot, [saved], [saved_order])
+    assert result.ok is False
+    assert result.broker_only_positions == (101,)
+    assert result.persisted_only_positions == (102,)
+    assert result.broker_only_orders == (201,)
+    assert result.persisted_only_orders == (202,)
+
+
+def test_recovery_comparison_detects_exact_ticket_symbol_and_volume_mismatch():
+    from execution_reconciliation import (
+        read_strategy_exposure_snapshot, compare_strategy_exposure,
+    )
+    broker = SimpleNamespace(ticket=101, symbol="EURUSD", magic=1234, volume=0.10)
+    snapshot = read_strategy_exposure_snapshot(
+        FakeExposureMT5(positions=[broker], orders=[]), 1234
+    )
+    saved = SimpleNamespace(ticket=101, symbol="GBPUSD", volume=0.20)
+    result = compare_strategy_exposure(snapshot, [saved], [])
+    assert result.ok is False
+    assert result.mismatched_positions == (101,)
+
+
+def test_recovery_comparison_is_idempotently_clean_for_matching_snapshot():
+    from execution_reconciliation import (
+        read_strategy_exposure_snapshot, compare_strategy_exposure,
+    )
+    broker = SimpleNamespace(ticket=101, symbol="EURUSD", magic=1234, volume=0.10)
+    pending = SimpleNamespace(ticket=201, symbol="GBPUSD", magic=1234, volume=0.20)
+    snapshot = read_strategy_exposure_snapshot(
+        FakeExposureMT5(positions=[broker], orders=[pending]), 1234
+    )
+    saved_pos = SimpleNamespace(ticket=101, symbol="EURUSD", volume=0.10)
+    saved_order = SimpleNamespace(ticket=201, symbol="GBPUSD", volume=0.20)
+    for _ in range(2):
+        result = compare_strategy_exposure(snapshot, [saved_pos], [saved_order])
+        assert result.ok is True
+        assert result.reason == "broker and persisted exposure match by exact ticket"
