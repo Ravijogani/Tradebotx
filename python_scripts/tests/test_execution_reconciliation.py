@@ -382,3 +382,117 @@ def test_account_execution_guard_fails_closed_without_identity(tmp_path):
     with pytest.raises(RuntimeError):
         with account_execution_guard(str(tmp_path), None, "Demo-Server"):
             pass
+
+
+class FakeExposureMT5:
+    def __init__(self, positions=None, orders=None, raise_positions=False, raise_orders=False):
+        self.positions = positions
+        self.orders = orders
+        self.raise_positions = raise_positions
+        self.raise_orders = raise_orders
+
+    def positions_get(self):
+        if self.raise_positions:
+            raise RuntimeError("positions unavailable")
+        return self.positions
+
+    def orders_get(self):
+        if self.raise_orders:
+            raise RuntimeError("orders unavailable")
+        return self.orders
+
+
+def test_strategy_snapshot_distinguishes_confirmed_empty_from_unavailable():
+    from execution_reconciliation import read_strategy_exposure_snapshot
+    empty = read_strategy_exposure_snapshot(FakeExposureMT5(positions=[], orders=[]), 1234)
+    assert empty.ok is True
+    assert empty.positions_available is True
+    assert empty.positions == ()
+    assert empty.pending_orders == ()
+
+    unavailable = read_strategy_exposure_snapshot(FakeExposureMT5(positions=None, orders=[]), 1234)
+    assert unavailable.ok is False
+    assert unavailable.positions_available is False
+    assert "returned None" in unavailable.reason
+
+    failed = read_strategy_exposure_snapshot(
+        FakeExposureMT5(positions=[], orders=[], raise_positions=True), 1234
+    )
+    assert failed.ok is False
+    assert failed.positions_available is False
+    assert "positions_get failed" in failed.reason
+
+
+def test_strategy_snapshot_preserves_positions_when_pending_order_read_fails():
+    from execution_reconciliation import read_strategy_exposure_snapshot
+    position = SimpleNamespace(ticket=81, symbol="EURUSD", magic=1234, volume=0.1)
+    snapshot = read_strategy_exposure_snapshot(
+        FakeExposureMT5(positions=[position], orders=None), 1234
+    )
+    assert snapshot.ok is False
+    assert snapshot.positions_available is True
+    assert snapshot.positions == (position,)
+    assert "orders_get returned None" in snapshot.reason
+
+
+def test_strategy_snapshot_filters_other_magic_and_validates_pending_orders():
+    from execution_reconciliation import read_strategy_exposure_snapshot
+    mine = SimpleNamespace(ticket=81, symbol="EURUSD", magic=1234, volume=0.1)
+    other = SimpleNamespace(ticket=82, symbol="EURUSD", magic=9999, volume=0.2)
+    pending = SimpleNamespace(ticket=91, symbol="GBPUSD", magic=1234, volume=0.3)
+    snapshot = read_strategy_exposure_snapshot(
+        FakeExposureMT5(positions=[mine, other], orders=[pending]), 1234
+    )
+    assert snapshot.ok is True
+    assert snapshot.positions == (mine,)
+    assert snapshot.pending_orders == (pending,)
+
+    invalid = SimpleNamespace(ticket=92, symbol="GBPUSD", magic=1234, volume=float("nan"))
+    rejected = read_strategy_exposure_snapshot(
+        FakeExposureMT5(positions=[], orders=[invalid]), 1234
+    )
+    assert rejected.ok is False
+    assert "invalid volume" in rejected.reason
+
+
+def _account_lock_process_worker(lock_root, entered, release, label, hold):
+    from execution_reconciliation import account_execution_guard
+    with account_execution_guard(lock_root, 12345, "Demo-Server", timeout_seconds=5):
+        entered.put(label)
+        if hold:
+            if not release.wait(8):
+                raise RuntimeError("test release event timed out")
+
+
+def test_account_execution_guard_serializes_separate_processes(tmp_path):
+    import multiprocessing
+    import queue
+    import time
+
+    ctx = multiprocessing.get_context("spawn")
+    entered = ctx.Queue()
+    release_first = ctx.Event()
+    first = ctx.Process(
+        target=_account_lock_process_worker,
+        args=(str(tmp_path), entered, release_first, "first", True),
+    )
+    second = ctx.Process(
+        target=_account_lock_process_worker,
+        args=(str(tmp_path), entered, release_first, "second", False),
+    )
+    first.start()
+    assert entered.get(timeout=5) == "first"
+    second.start()
+    time.sleep(0.25)
+    try:
+        assert entered.get_nowait() is None
+    except queue.Empty:
+        pass
+    else:
+        raise AssertionError("second process entered while first process held account lock")
+    release_first.set()
+    assert entered.get(timeout=5) == "second"
+    first.join(5)
+    second.join(5)
+    assert first.exitcode == 0
+    assert second.exitcode == 0
