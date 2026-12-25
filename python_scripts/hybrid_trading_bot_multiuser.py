@@ -9229,8 +9229,24 @@ def order_delete_compat(ticket) -> bool:
                 "broker history will decide whether it is safe"
             )
 
+    try:
+        expected_order_volume = float(
+            getattr(order, "volume_current", 0.0)
+            or getattr(order, "volume_initial", 0.0)
+            or getattr(order, "volume", 0.0)
+        )
+    except (TypeError, ValueError, OverflowError):
+        expected_order_volume = 0.0
+    if not math.isfinite(expected_order_volume) or expected_order_volume <= 0:
+        reason = f"pending order #{order_id} has invalid remaining/initial volume"
+        state.execution_uncertain = True
+        if not write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER,
+                                     order.symbol, reason, order_id):
+            raise SystemExit("Pending-order volume latch persistence failed")
+        return False
+
     outcome = reconcile_pending_order_activation(
-        mt5, order_id, order.symbol, MAGIC_NUMBER, float(order.volume)
+        mt5, order_id, order.symbol, MAGIC_NUMBER, expected_order_volume
     )
     if outcome.status == ExecutionStatus.REJECTED:
         logger.info(f"[CANCEL] Broker history confirms pending order #{order_id} ended without a fill")
