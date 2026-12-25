@@ -1,5 +1,10 @@
 """Tests for fail-closed broker startup exposure snapshots."""
+import pathlib
+import sys
 from types import SimpleNamespace
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
 
 import pytest
 
