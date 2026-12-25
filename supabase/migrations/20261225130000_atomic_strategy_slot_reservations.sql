@@ -4,6 +4,7 @@
 
 ALTER TABLE public.user_strategies
   ADD COLUMN IF NOT EXISTS mt5_account_id uuid,
+  ADD COLUMN IF NOT EXISTS mt5_account_snapshot jsonb,
   ADD COLUMN IF NOT EXISTS start_reservation_token uuid,
   ADD COLUMN IF NOT EXISTS start_reservation_consumed_at timestamptz;
 
@@ -69,7 +70,7 @@ BEGIN
   -- Bind the strategy reservation to the exact account selected in the
   -- account vault. This row lock serializes a concurrent primary/deactivation
   -- update until the reservation transaction commits.
-  SELECT id, mt5_account, mt5_server, broker_name
+  SELECT id, account_name, mt5_account, mt5_server, broker_name
   INTO v_mt5_account
   FROM public.user_mt5_accounts
   WHERE id = p_mt5_account_id
@@ -156,16 +157,23 @@ BEGIN
   END IF;
 
   INSERT INTO public.user_strategies (
-    user_id, strategy_id, mt5_account_id, is_running, status, started_at,
+    user_id, strategy_id, mt5_account_id, mt5_account_snapshot, is_running, status, started_at,
     stopped_at, bot_pid, start_reservation_token, start_reservation_consumed_at
   )
   VALUES (
-    v_user_id, p_strategy_id, v_mt5_account.id, false, 'starting', now(),
-    NULL, NULL, v_reservation_token, NULL
+    v_user_id, p_strategy_id, v_mt5_account.id,
+    jsonb_build_object(
+      'account_name', v_mt5_account.account_name,
+      'mt5_account', v_mt5_account.mt5_account,
+      'mt5_server', v_mt5_account.mt5_server,
+      'broker_name', v_mt5_account.broker_name
+    ),
+    false, 'starting', now(), NULL, NULL, v_reservation_token, NULL
   )
   ON CONFLICT (user_id, strategy_id)
   DO UPDATE SET
     mt5_account_id = EXCLUDED.mt5_account_id,
+    mt5_account_snapshot = EXCLUDED.mt5_account_snapshot,
     is_running = false,
     status = 'starting',
     started_at = now(),
@@ -191,6 +199,7 @@ BEGIN
     'user_id', v_reserved.user_id,
     'strategy_id', v_reserved.strategy_id,
     'mt5_account_id', v_reserved.mt5_account_id,
+    'mt5_account_snapshot', v_reserved.mt5_account_snapshot,
     'status', v_reserved.status,
     'started_at', v_reserved.started_at,
     'reservation_token', v_reserved.start_reservation_token
@@ -265,12 +274,14 @@ BEGIN
   IF current_user IN ('anon', 'authenticated') THEN
     IF TG_OP = 'INSERT' THEN
       IF NEW.mt5_account_id IS NOT NULL
+         OR NEW.mt5_account_snapshot IS NOT NULL
          OR NEW.start_reservation_token IS NOT NULL
          OR NEW.start_reservation_consumed_at IS NOT NULL THEN
         RAISE EXCEPTION 'Strategy account binding and reservation fields are server-managed';
       END IF;
     ELSIF TG_OP = 'UPDATE' THEN
       IF NEW.mt5_account_id IS DISTINCT FROM OLD.mt5_account_id
+         OR NEW.mt5_account_snapshot IS DISTINCT FROM OLD.mt5_account_snapshot
          OR NEW.start_reservation_token IS DISTINCT FROM OLD.start_reservation_token
          OR NEW.start_reservation_consumed_at IS DISTINCT FROM OLD.start_reservation_consumed_at THEN
         RAISE EXCEPTION 'Strategy account binding and reservation fields are server-managed';
