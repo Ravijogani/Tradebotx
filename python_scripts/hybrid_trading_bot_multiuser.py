@@ -8797,6 +8797,11 @@ def place_ai_trade(local_signal: Dict, account_equity: float, current_daily_pnl:
         else:
             request["type_filling"] = mt5.ORDER_FILLING_RETURN
         
+        _correlation_ok, _correlation_reason = correlation_tracker.should_allow_trade(symbol)
+        if not _correlation_ok:
+            logger.warning(f"[CORRELATION RISK VETO] {symbol}: {_correlation_reason}")
+            return False
+
         _account_gate_ok, _account_gate_reason = risk_limits.check_account_exposure(
             mt5, symbol, direction, actual_risk_pct,
             config.MAX_CONCURRENT_TRADES,
