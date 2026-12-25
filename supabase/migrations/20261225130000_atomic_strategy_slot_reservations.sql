@@ -1,0 +1,197 @@
+-- Serialize strategy starts per user and issue a one-time server-side
+-- reservation token. The plan limit is read from the database, never supplied
+-- by the browser, so concurrent start requests cannot oversubscribe a plan.
+
+ALTER TABLE public.user_strategies
+  ADD COLUMN IF NOT EXISTS start_reservation_token uuid;
+
+CREATE OR REPLACE FUNCTION public.reserve_strategy_slot(p_strategy_id uuid)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $function$
+DECLARE
+  v_user_id uuid := auth.uid();
+  v_subscription record;
+  v_strategy record;
+  v_existing public.user_strategies%ROWTYPE;
+  v_reserved public.user_strategies%ROWTYPE;
+  v_active_count integer;
+  v_reservation_token uuid := gen_random_uuid();
+  v_plan_rank integer;
+  v_strategy_rank integer;
+BEGIN
+  IF v_user_id IS NULL THEN
+    RAISE EXCEPTION 'Authentication required to reserve a strategy slot';
+  END IF;
+  IF p_strategy_id IS NULL THEN
+    RAISE EXCEPTION 'Strategy ID is required';
+  END IF;
+
+  -- All start requests for one user serialize here, including requests for
+  -- different strategy IDs. This lock is held until the transaction commits.
+  PERFORM pg_advisory_xact_lock(hashtextextended(v_user_id::text, 0));
+
+  SELECT
+    us.status, us.subscription_ends_at, us.trial_ends_at,
+    p.plan_type, p.max_strategies, p.is_active
+  INTO v_subscription
+  FROM public.user_subscriptions us
+  JOIN public.plans p ON p.id = us.plan_id
+  WHERE us.user_id = v_user_id
+  FOR UPDATE OF us;
+
+  IF NOT FOUND OR v_subscription.is_active IS DISTINCT FROM true THEN
+    RAISE EXCEPTION 'No active subscription plan found';
+  END IF;
+  IF v_subscription.status = 'trial' THEN
+    IF v_subscription.trial_ends_at IS NULL OR v_subscription.trial_ends_at <= now() THEN
+      RAISE EXCEPTION 'Your plan trial has expired';
+    END IF;
+  ELSIF v_subscription.status <> 'active' THEN
+    RAISE EXCEPTION 'Your subscription is not active';
+  END IF;
+  IF v_subscription.subscription_ends_at IS NOT NULL
+     AND v_subscription.subscription_ends_at <= now() THEN
+    RAISE EXCEPTION 'Your subscription has expired';
+  END IF;
+  IF v_subscription.max_strategies IS NULL OR v_subscription.max_strategies < 0 THEN
+    RAISE EXCEPTION 'Your plan has an invalid concurrent strategy limit';
+  END IF;
+
+  v_plan_rank := CASE v_subscription.plan_type
+    WHEN 'free' THEN 0 WHEN 'pro' THEN 1 WHEN 'enterprise' THEN 2 ELSE -1
+  END;
+  IF v_plan_rank < 0 THEN
+    RAISE EXCEPTION 'Your subscription plan is unsupported';
+  END IF;
+
+  SELECT id, name, plan_type, python_script_path, is_active
+  INTO v_strategy
+  FROM public.strategies
+  WHERE id = p_strategy_id;
+
+  IF NOT FOUND OR v_strategy.is_active IS DISTINCT FROM true THEN
+    RAISE EXCEPTION 'This strategy is unavailable or inactive';
+  END IF;
+  v_strategy_rank := CASE v_strategy.plan_type
+    WHEN 'free' THEN 0 WHEN 'pro' THEN 1 WHEN 'enterprise' THEN 2 ELSE -1
+  END;
+  IF v_strategy_rank < 0 OR v_strategy_rank > v_plan_rank THEN
+    RAISE EXCEPTION 'This strategy is not included in your current plan';
+  END IF;
+  IF v_strategy.python_script_path NOT IN (
+    'hybrid_trading_bot_multiuser.py', 'intraday.py', 'structural_swing_pro.py'
+  ) THEN
+    RAISE EXCEPTION 'This strategy has no valid MT5 engine mapping';
+  END IF;
+
+  SELECT *
+  INTO v_existing
+  FROM public.user_strategies
+  WHERE user_id = v_user_id AND strategy_id = p_strategy_id
+  FOR UPDATE;
+
+  IF FOUND THEN
+    IF v_existing.is_running IS TRUE
+       OR v_existing.status IN ('running', 'stopping') THEN
+      RAISE EXCEPTION 'This strategy is already running or stopping';
+    END IF;
+    IF v_existing.status = 'starting'
+       AND v_existing.started_at > now() - interval '2 minutes' THEN
+      RAISE EXCEPTION 'This strategy is already starting; wait for startup reconciliation';
+    END IF;
+  END IF;
+
+  SELECT count(*)
+  INTO v_active_count
+  FROM public.user_strategies
+  WHERE user_id = v_user_id
+    AND strategy_id <> p_strategy_id
+    AND (
+      is_running IS TRUE
+      OR status IN ('starting', 'running', 'stopping')
+    );
+
+  IF v_active_count >= v_subscription.max_strategies THEN
+    RAISE EXCEPTION 'Your plan allows % concurrent strategy(ies); % other strategy(ies) are active or transitioning',
+      v_subscription.max_strategies, v_active_count;
+  END IF;
+
+  INSERT INTO public.user_strategies (
+    user_id, strategy_id, is_running, status, started_at,
+    stopped_at, bot_pid, start_reservation_token
+  )
+  VALUES (
+    v_user_id, p_strategy_id, false, 'starting', now(),
+    NULL, NULL, v_reservation_token
+  )
+  ON CONFLICT (user_id, strategy_id)
+  DO UPDATE SET
+    is_running = false,
+    status = 'starting',
+    started_at = now(),
+    stopped_at = NULL,
+    bot_pid = NULL,
+    start_reservation_token = EXCLUDED.start_reservation_token
+  WHERE public.user_strategies.is_running IS NOT TRUE
+    AND public.user_strategies.status NOT IN ('running', 'stopping')
+    AND (
+      public.user_strategies.status IS DISTINCT FROM 'starting'
+      OR public.user_strategies.started_at <= now() - interval '2 minutes'
+    )
+  RETURNING * INTO v_reserved;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'A strategy start is already in progress';
+  END IF;
+
+  RETURN jsonb_build_object(
+    'id', v_reserved.id,
+    'user_id', v_reserved.user_id,
+    'strategy_id', v_reserved.strategy_id,
+    'status', v_reserved.status,
+    'started_at', v_reserved.started_at,
+    'reservation_token', v_reserved.start_reservation_token
+  );
+END;
+$function$;
+
+CREATE OR REPLACE FUNCTION public.consume_strategy_start_reservation(
+  p_strategy_id uuid,
+  p_reservation_token uuid
+)
+RETURNS boolean
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $function$
+DECLARE
+  v_user_id uuid := auth.uid();
+  v_consumed boolean := false;
+BEGIN
+  IF v_user_id IS NULL OR p_strategy_id IS NULL OR p_reservation_token IS NULL THEN
+    RETURN false;
+  END IF;
+
+  PERFORM pg_advisory_xact_lock(hashtextextended(v_user_id::text, 0));
+
+  UPDATE public.user_strategies
+  SET start_reservation_token = NULL
+  WHERE user_id = v_user_id
+    AND strategy_id = p_strategy_id
+    AND start_reservation_token = p_reservation_token
+    AND status = 'starting'
+    AND is_running IS NOT TRUE
+    AND started_at > now() - interval '5 minutes';
+
+  v_consumed := FOUND;
+  RETURN v_consumed;
+END;
+$function$;
+
+REVOKE ALL ON FUNCTION public.reserve_strategy_slot(uuid) FROM PUBLIC, anon;
+REVOKE ALL ON FUNCTION public.consume_strategy_start_reservation(uuid, uuid) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.reserve_strategy_slot(uuid) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.consume_strategy_start_reservation(uuid, uuid) TO authenticated;
