@@ -412,7 +412,10 @@ def test_account_execution_guard_serializes_separate_processes(tmp_path):
     first.join(5)
     second.join(5)
     assert first.exitcode == 0
-    assert second.exitcode == 0\n\n\nif __name__ == "__main__":
+    assert second.exitcode == 0
+
+
+if __name__ == "__main__":
     tests = [value for name, value in globals().copy().items()
              if name.startswith("test_") and callable(value)]
     failures = []
@@ -424,4 +427,4 @@ def test_account_execution_guard_serializes_separate_processes(tmp_path):
             failures.append((test.__name__, exc))
             print("FAIL:", test.__name__, repr(exc))
     print(f"\n{len(tests) - len(failures)} passed, {len(failures)} failed")
-    raise SystemExit(bool(failures))\n
+    raise SystemExit(bool(failures))
