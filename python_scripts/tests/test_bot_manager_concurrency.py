@@ -46,6 +46,12 @@ class BotManagerConcurrencyTests(unittest.TestCase):
         self.assertIn("if stop_all:", body)
         self.assertIn("running_bots.for_user(user_id)", body)
 
+    def test_registry_state_file_uses_atomic_replace(self):
+        node = find_function("_persist_locked")
+        body = ast.get_source_segment(SOURCE, node)
+        self.assertIn("temp_path.write_text", body)
+        self.assertIn("os.replace(temp_path, self._state_path)", body)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
