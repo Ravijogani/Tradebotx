@@ -9165,31 +9165,99 @@ def weekend_state(now_ny: Optional[datetime] = None) -> str:
     return 'OPEN'
 
 
+@serialized_account_execution
 def order_delete_compat(ticket) -> bool:
-    """
-    Cancel a pending order.
-
-    The MetaTrader5 python package has no mt5.order_delete() -- pending orders
-    are removed with an order_send(TRADE_ACTION_REMOVE) request. Calling the
-    non-existent attribute raised:
-        module 'MetaTrader5' has no attribute 'order_delete'
-    """
+    """Cancel a pending order only after broker history proves no fill remains."""
     try:
-        fn = getattr(mt5, 'order_delete', None)
-        if callable(fn):
-            return bool(fn(ticket))
-        res = mt5.order_send({
-            "action": mt5.TRADE_ACTION_REMOVE,
-            "order": int(ticket),
-        })
-        ok = bool(res) and getattr(res, 'retcode', None) == mt5.TRADE_RETCODE_DONE
-        if not ok:
-            logger.warning(f"[CANCEL] could not remove pending order #{ticket}: "
-                           f"{getattr(res, 'comment', 'no result')}")
-        return ok
-    except Exception as e:
-        logger.error(f"[CANCEL] order removal failed for #{ticket}: {e}")
+        order_id = int(ticket)
+    except (TypeError, ValueError, OverflowError):
         return False
+
+    try:
+        live_orders = mt5.orders_get(ticket=order_id)
+    except Exception as exc:
+        live_orders = None
+        reason = f"pending-order lookup failed ({type(exc).__name__})"
+    else:
+        reason = "pending-order lookup returned None"
+    if live_orders is None:
+        state.execution_uncertain = True
+        if not write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER,
+                                     "PENDING_CANCEL", reason, order_id):
+            raise SystemExit("Pending-order cancellation latch persistence failed")
+        logger.critical(f"[CANCEL HALT] #{order_id}: {reason}; new entries halted")
+        return False
+    if len(live_orders) > 1:
+        reason = f"multiple live pending-order rows for ticket {order_id}"
+        state.execution_uncertain = True
+        if not write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER,
+                                     "PENDING_CANCEL", reason, order_id):
+            raise SystemExit("Pending-order ambiguity latch persistence failed")
+        return False
+
+    if live_orders:
+        order = live_orders[0]
+    else:
+        try:
+            history_orders = mt5.history_orders_get(ticket=order_id)
+        except Exception as exc:
+            history_orders = None
+            reason = f"pending-order history lookup failed ({type(exc).__name__})"
+        else:
+            reason = "pending order absent from live and history queries"
+        if not history_orders or len(history_orders) != 1:
+            state.execution_uncertain = True
+            if not write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER,
+                                         "PENDING_CANCEL", reason, order_id):
+                raise SystemExit("Pending-order history latch persistence failed")
+            logger.critical(f"[CANCEL HALT] #{order_id}: {reason}; new entries halted")
+            return False
+        order = history_orders[0]
+
+    if getattr(order, "magic", None) != MAGIC_NUMBER:
+        logger.error(f"[CANCEL] Refusing to cancel order #{order_id} owned by another strategy")
+        return False
+
+    if live_orders:
+        result = mt5.order_send({
+            "action": mt5.TRADE_ACTION_REMOVE, "order": order_id,
+        })
+        if not result or getattr(result, "retcode", None) != mt5.TRADE_RETCODE_DONE:
+            logger.warning(
+                f"[CANCEL] remove request for #{order_id} returned "
+                f"{getattr(result, 'comment', 'no result') if result else 'no result'}; "
+                "broker history will decide whether it is safe"
+            )
+
+    outcome = reconcile_pending_order_activation(
+        mt5, order_id, order.symbol, MAGIC_NUMBER, float(order.volume)
+    )
+    if outcome.status == ExecutionStatus.REJECTED:
+        logger.info(f"[CANCEL] Broker history confirms pending order #{order_id} ended without a fill")
+        return True
+    if outcome.status == ExecutionStatus.FILLED and outcome.position_ticket:
+        try:
+            positions = mt5.positions_get(ticket=outcome.position_ticket)
+        except Exception:
+            positions = None
+        if positions and len(positions) == 1:
+            logger.warning(
+                f"[CANCEL] Order #{order_id} activated during cancellation; "
+                f"closing resulting position #{outcome.position_ticket}"
+            )
+            return close_position_safely(positions[0], "PendingCancelRace")
+        reason = "pending order activated but resulting live position could not be verified"
+    else:
+        reason = f"pending-order cancellation unresolved: {outcome.reason}"
+
+    state.execution_uncertain = True
+    if not write_execution_latch(
+        DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, order.symbol,
+        reason, outcome.order_ticket or order_id, outcome.deal_ticket, outcome.filled_volume,
+    ):
+        raise SystemExit("Pending-order cancellation uncertainty latch persistence failed")
+    logger.critical(f"[CANCEL HALT] #{order_id}: {reason}; new entries halted")
+    return False
 
 
 def flatten_for_weekend() -> int:
