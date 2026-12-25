@@ -6801,17 +6801,7 @@ def manage_all_positions():
                         f"({_spread_now/_normal_max:.0f}x normal). "
                         f"Closing to prevent SL spike hit."
                     )
-                    _tick2 = mt5.symbol_info_tick(_pos.symbol)
-                    if _tick2:
-                        mt5.order_send({
-                            "action": mt5.TRADE_ACTION_DEAL, "position": _pos.ticket,
-                            "symbol": _pos.symbol, "volume": _pos.volume,
-                            "type": mt5.ORDER_TYPE_SELL if _pos.type == 0 else mt5.ORDER_TYPE_BUY,
-                            "price": _tick2.bid if _pos.type == 0 else _tick2.ask,
-                            "deviation": 50, "magic": MAGIC_NUMBER,
-                            "comment": "SpikeGuard_Exit",
-                            "type_time": mt5.ORDER_TIME_GTC, "type_filling": mt5.ORDER_FILLING_IOC
-                        })
+                    close_position_safely(_pos, "SpikeGuard_Exit")
             except Exception as _spe:
                 logger.debug(f"[SPIKE GUARD] Error checking {_pos.symbol}: {_spe}")
 
