@@ -132,6 +132,13 @@ def test_missing_account_equity_fails_closed():
     ok, reason = gate(FakeMT5(equity=0.0))
     assert not ok and "equity" in reason.lower(), reason
 
+def test_all_primary_engines_use_the_shared_account_gate():
+    for filename in (
+        "hybrid_trading_bot_multiuser.py", "intraday.py", "structural_swing_pro.py"
+    ):
+        source = (ROOT / filename).read_text(encoding="utf-8")
+        assert "risk_limits.check_account_exposure(" in source, filename
+
 
 if __name__ == "__main__":
     tests = [value for name, value in globals().copy().items()
