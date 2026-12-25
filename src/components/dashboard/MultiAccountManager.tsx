@@ -124,17 +124,15 @@ export const MultiAccountManager = () => {
   };
 
   const handleDelete = async (id: string) => {
-    if (!confirm("Are you sure you want to delete this account?")) return;
+    if (!confirm("Delete this MT5 account? Accounts used by a running or unreconciled strategy must be stopped first. Historical strategy records retain an account snapshot.")) return;
 
     try {
-      const { error } = await supabase
-        .from("user_mt5_accounts")
-        .delete()
-        .eq("id", id);
-
+      const { error } = await supabase.rpc("delete_mt5_account", {
+        p_account_id: id,
+      });
       if (error) throw error;
       toast({ title: "Account deleted" });
-      loadAccounts();
+      await loadAccounts();
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       toast({
@@ -147,23 +145,12 @@ export const MultiAccountManager = () => {
 
   const handleSetPrimary = async (id: string) => {
     try {
-      const { data: { user } } = await supabase.auth.getUser();
-      if (!user) return;
-
-      // Unset all primary
-      await supabase
-        .from("user_mt5_accounts")
-        .update({ is_primary: false })
-        .eq("user_id", user.id);
-
-      // Set new primary
-      await supabase
-        .from("user_mt5_accounts")
-        .update({ is_primary: true })
-        .eq("id", id);
-
+      const { error } = await supabase.rpc("set_primary_mt5_account", {
+        p_account_id: id,
+      });
+      if (error) throw error;
       toast({ title: "Primary account updated" });
-      loadAccounts();
+      await loadAccounts();
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       toast({
@@ -176,13 +163,12 @@ export const MultiAccountManager = () => {
 
   const toggleActive = async (id: string, isActive: boolean) => {
     try {
-      const { error } = await supabase
-        .from("user_mt5_accounts")
-        .update({ is_active: isActive })
-        .eq("id", id);
-
+      const { error } = await supabase.rpc("set_mt5_account_active", {
+        p_account_id: id,
+        p_is_active: isActive,
+      });
       if (error) throw error;
-      loadAccounts();
+      await loadAccounts();
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       toast({
