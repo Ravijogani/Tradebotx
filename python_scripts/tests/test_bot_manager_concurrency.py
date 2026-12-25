@@ -52,6 +52,11 @@ class BotManagerConcurrencyTests(unittest.TestCase):
         self.assertIn("temp_path.write_text", body)
         self.assertIn("os.replace(temp_path, self._state_path)", body)
 
+    def test_selected_mt5_account_id_is_preserved_for_child_and_registry(self):
+        self.assertIn("child_env['MT5_ACCOUNT_ID']", SOURCE)
+        self.assertIn("config.get('mt5_account_id', '')", SOURCE)
+        self.assertIn("'mt5_account_id': config.get('mt5_account_id')", SOURCE)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
