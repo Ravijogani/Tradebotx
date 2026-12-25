@@ -26,7 +26,7 @@ serve(async (req) => {
       throw new Error('Not authenticated');
     }
 
-    const { action, strategyId, mt5AccountId } = await req.json();
+    const { action, strategyId, mt5AccountId, reservationToken } = await req.json();
 
     const ALLOWED_ACTIONS = new Set(['start', 'stop']);
     if (!ALLOWED_ACTIONS.has(action)) {
@@ -129,6 +129,26 @@ serve(async (req) => {
         gemini_api_key: Deno.env.get('GEMINI_API_KEY'),
         action: action,
       };
+    }
+
+    // A start command must consume the one-time reservation created by
+    // reserve_strategy_slot(). This blocks direct trigger-bot calls and
+    // duplicate retries from launching a second worker for the same slot.
+    if (action === 'start') {
+      if (typeof reservationToken !== 'string' || !reservationToken) {
+        throw new Error('A valid strategy start reservation is required');
+      }
+      const { data: reservationConsumed, error: reservationError } = await supabaseClient.rpc(
+        'consume_strategy_start_reservation',
+        {
+          p_strategy_id: strategyId,
+          p_reservation_token: reservationToken,
+        }
+      );
+      if (reservationError || reservationConsumed !== true) {
+        console.error('Strategy start reservation could not be consumed:', reservationError);
+        throw new Error('Strategy start reservation is invalid, expired or already used. Start again from the dashboard.');
+      }
     }
 
     // Send command to AWS Lightsail bot manager
