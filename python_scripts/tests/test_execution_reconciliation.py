@@ -400,6 +400,17 @@ def test_hybrid_partial_close_uses_broker_reconciliation_and_latch():
     assert "@serialized_account_execution" in source[max(0, start - 50):start]
 
 
+def test_hybrid_close_sync_waits_for_broker_absence_and_aggregates_close_deals():
+    source = (ROOT / "hybrid_trading_bot_multiuser.py").read_text(encoding="utf-8")
+    start = source.index("def update_closed_trades():")
+    end = source.index("\ndef analyze_loss_with_ai", start)
+    body = source[start:end]
+    assert "positions_get(ticket=ticket)" in body
+    assert "live_position is None or len(live_position) > 0" in body
+    assert "history_deals_get(position=ticket)" in body
+    assert "sum(float(getattr(item, \"profit\"" in body
+
+
 def _account_lock_process_worker(lock_root, entered, release, attempted, label, hold):
     from execution_reconciliation import account_execution_guard
     attempted.set()
