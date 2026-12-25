@@ -1577,10 +1577,12 @@ def sync_closed_trades() -> None:
             if deals is None:
                 logger.warning(f"[SYNC] Close history unavailable for #{ticket}; retaining state")
                 continue
+            _pi = state.open_positions.get(ticket)
+            expected_symbol = _pi.get("symbol") if isinstance(_pi, dict) else None
             matching_closes = [
                 deal for deal in deals
                 if getattr(deal, "position_id", None) == ticket
-                and getattr(deal, "magic", None) == MAGIC_NUMBER
+                and (not expected_symbol or getattr(deal, "symbol", None) == expected_symbol)
                 and getattr(deal, "entry", None) in close_entries
             ]
             if not matching_closes:
@@ -1595,7 +1597,6 @@ def sync_closed_trades() -> None:
                 continue
 
             logger.info(f"[SYNC] Ticket {ticket} closed externally (SL/TP) | P&L: ${profit:.2f}")
-            _pi = state.open_positions.get(ticket)
             if _pi:
                 _attribute_and_log_exit(ticket, _pi, close_price, profit)
             db_manager.update_trade_close(ticket, close_price, profit)
