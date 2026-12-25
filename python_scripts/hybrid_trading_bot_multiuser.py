@@ -12149,33 +12149,49 @@ def place_swappy_pending_order(symbol: str, sw: dict, direction: str,
         if _lesson_halve_size:
             _final_risk_pct = _final_risk_pct * 0.5
 
-        # PORTFOLIO GATE FIX: Swappy previously bypassed SymbolCorrelationTracker,
-        # MAX_CONCURRENT_TRADES, and the 25% total-portfolio-risk cap entirely
-        # -- all three only ever checked in the shared setup pipeline
-        # (Shaakuni/EMA scalp). Same architectural gap as the ban/unban and
-        # sizing fixes; see portfolio_risk_gates_allow's docstring.
-        _gate_ok, _gate_reason = portfolio_risk_gates_allow(symbol, _final_risk_pct, direction)
-        if not _gate_ok:
-            logger.info(f"[SWAPPY 3C] {symbol}: blocked by {_gate_reason}")
-            return False
-
+        # Verify the broker-projected pending-order risk after final volume sizing.
         risk_amount = account_equity * (_final_risk_pct / 100.0)
         sl_dist     = abs(entry_price - sl)
         if sl_dist <= 0: return False
 
-        tick_val  = sym_info.trade_tick_value
-        tick_size = sym_info.trade_tick_size
-        if tick_val and tick_val > 0 and tick_size > 0:
-            pip_value_per_lot = (tick_val / tick_size) * sym_info.point
-            lot_raw = risk_amount / max(sl_dist * (pip_value_per_lot / sym_info.point), 0.001)
-        else:
-            lot_raw = risk_amount / max(sl_dist * 10, 0.001)
+        _swappy_market_side = mt5.ORDER_TYPE_BUY if direction == 'BUY' else mt5.ORDER_TYPE_SELL
+        try:
+            _swappy_risk_per_lot = mt5.order_calc_profit(
+                _swappy_market_side, symbol, 1.0, float(entry_price), float(sl)
+            )
+            _swappy_risk_per_lot = abs(float(_swappy_risk_per_lot))
+            if not math.isfinite(_swappy_risk_per_lot) or _swappy_risk_per_lot <= 0:
+                raise ValueError("invalid broker risk per lot")
+        except Exception as exc:
+            logger.error(f"[SWAPPY 3C] {symbol}: broker risk calculation unavailable: {exc}")
+            return False
+        lot_raw = risk_amount / _swappy_risk_per_lot
 
         lot_step = sym_info.volume_step
         lot_size = risk_limits.floor_volume_to_step(
             lot_raw, lot_step, sym_info.volume_min, sym_info.volume_max)
         if lot_size <= 0:
             logger.info(f"[SWAPPY 3C] {symbol}: risk budget is below broker minimum volume; setup skipped")
+            return False
+
+        try:
+            _swappy_projected_loss = mt5.order_calc_profit(
+                _swappy_market_side, symbol, float(lot_size),
+                float(entry_price), float(sl)
+            )
+            _swappy_projected_loss = abs(float(_swappy_projected_loss))
+            if not math.isfinite(_swappy_projected_loss) or _swappy_projected_loss <= 0:
+                raise ValueError("invalid projected pending-order loss")
+            _swappy_actual_risk_pct = _swappy_projected_loss / float(account_equity) * 100.0
+        except Exception as exc:
+            logger.error(f"[SWAPPY 3C] {symbol}: final pending-order risk unavailable: {exc}")
+            return False
+
+        _gate_ok, _gate_reason = portfolio_risk_gates_allow(
+            symbol, _swappy_actual_risk_pct, direction
+        )
+        if not _gate_ok:
+            logger.info(f"[SWAPPY 3C] {symbol}: blocked by {_gate_reason}")
             return False
 
         # DYNAMIC TP FIX: was unconditionally 3:1 RR regardless of market
