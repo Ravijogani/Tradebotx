@@ -30,7 +30,7 @@ import google.generativeai as genai
 import market_intelligence as mi
 import bot_control
 import risk_limits
-from execution_reconciliation import (ExecutionStatus, classify_market_order_result, reconcile_market_order_position, read_execution_latch, write_execution_latch, serialized_account_execution, read_strategy_exposure_snapshot)
+from execution_reconciliation import (ExecutionStatus, classify_market_order_result, reconcile_market_order_position, read_execution_latch, write_execution_latch, serialized_account_execution, read_strategy_exposure_snapshot, reconcile_close_order_result)
 import structure_tools as st
 import decision_journal as dj
 from datetime import datetime, timezone, timedelta
@@ -4184,70 +4184,86 @@ def modify_position_sl(position, new_sl: float) -> bool:
         logger.error(f"[ERROR] Exception modifying SL: {e}")
         return False
 
+@serialized_account_execution
 def close_position(position):
-    """Close a position"""
+    """Close only after the broker deal and exact remaining position are reconciled."""
     try:
-        symbol = position.symbol
-        ticket = position.ticket
-        lot = position.volume
-        
-        if position.type == mt5.POSITION_TYPE_BUY:
-            order_type = mt5.ORDER_TYPE_SELL
-            price = mt5.symbol_info_tick(symbol).bid
-        else:
-            order_type = mt5.ORDER_TYPE_BUY
-            price = mt5.symbol_info_tick(symbol).ask
-        
-        request = {
-            "action": mt5.TRADE_ACTION_DEAL,
-            "symbol": symbol,
-            "volume": lot,
-            "type": order_type,
-            "position": ticket,
-            "price": price,
-            "deviation": 20,
-            "magic": MAGIC_NUMBER,
-            "comment": "Intraday_Close",
-            "type_time": mt5.ORDER_TIME_GTC,
-            "type_filling": mt5.ORDER_FILLING_IOC,
-        }
-        
-        # NOTE: No spread gate on CLOSE -- must always close regardless of spread
-        result = mt5.order_send(request)
-        
-        if result.retcode == mt5.TRADE_RETCODE_DONE:
-            logger.info(f"[OK] Position closed: {symbol} | Ticket: {ticket}")
-            
-            # --- SYNC TO SUPABASE ---
-            # --- SYNC TO SUPABASE ---
-            profit = 0.0
-            try:
-                if hasattr(result, 'deal') and result.deal > 0:
-                    deals = mt5.history_deals_get(ticket=result.deal)
-                    if deals and len(deals) > 0:
-                        profit = deals[0].profit
-                elif hasattr(result, 'profit'):
-                     profit = result.profit
-            except Exception as e:
-                logger.error(f"Error fetching close profit: {e}")
-            
-            _pi = state.open_positions.get(ticket)
-            if _pi:
-                _attribute_and_log_exit(int(ticket), _pi, result.price, profit)
-            db_manager.update_trade_close(int(ticket), result.price, profit, "Intraday_Close")
-
-            if ticket in state.open_positions:
-                pos_info = state.open_positions[ticket]
-                portfolio_manager.remove_exposure(symbol, pos_info.get('risk_pct', 0.0))
-                del state.open_positions[ticket]
-            if ticket in state.position_open_times:
-                del state.position_open_times[ticket]
-            
-            return True
-        else:
-            logger.error(f"Failed to close position: {result.comment}")
+        symbol, ticket, lot = position.symbol, int(position.ticket), float(position.volume)
+        tick = mt5.symbol_info_tick(symbol)
+        if tick is None:
+            logger.error(f"[CLOSE] No quote for {symbol}; position remains open")
             return False
-            
+        if position.type == mt5.POSITION_TYPE_BUY:
+            order_type, price = mt5.ORDER_TYPE_SELL, tick.bid
+        else:
+            order_type, price = mt5.ORDER_TYPE_BUY, tick.ask
+        if not math.isfinite(float(price)) or float(price) <= 0:
+            logger.error(f"[CLOSE] Invalid close quote for {symbol}; position remains open")
+            return False
+
+        request = {
+            "action": mt5.TRADE_ACTION_DEAL, "symbol": symbol, "volume": lot,
+            "type": order_type, "position": ticket, "price": price,
+            "deviation": 20, "magic": MAGIC_NUMBER, "comment": "Intraday_Close",
+            "type_time": mt5.ORDER_TIME_GTC, "type_filling": mt5.ORDER_FILLING_IOC,
+        }
+        # No spread gate on exits: the protective close must remain available.
+        result = mt5.order_send(request)
+        outcome = reconcile_close_order_result(
+            mt5, result, ticket, symbol, MAGIC_NUMBER, lot, lot
+        )
+
+        if outcome.status == ExecutionStatus.REJECTED:
+            logger.error(f"[CLOSE] Broker explicitly rejected {symbol} #{ticket}: {outcome.reason}")
+            return False
+        if outcome.status == ExecutionStatus.PARTIALLY_FILLED:
+            state.execution_uncertain = True
+            if ticket in state.open_positions and outcome.remaining_volume is not None:
+                state.open_positions[ticket]['lot_size'] = outcome.remaining_volume
+            saved = write_execution_latch(
+                DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, symbol,
+                f"intraday close partially filled; operator review required: {outcome.reason}",
+                outcome.order_ticket, outcome.deal_ticket, outcome.filled_volume,
+            )
+            if not saved:
+                raise SystemExit("Intraday partial-close latch persistence failed")
+            logger.critical(
+                f"[CLOSE REVIEW] {symbol} #{ticket}: filled {outcome.filled_volume:.4f}; "
+                f"remaining {outcome.remaining_volume}; new entries halted"
+            )
+            return False
+        if outcome.status != ExecutionStatus.FILLED:
+            state.execution_uncertain = True
+            saved = write_execution_latch(
+                DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, symbol,
+                f"intraday close execution unresolved; do not retry: {outcome.reason}",
+                outcome.order_ticket, outcome.deal_ticket, outcome.filled_volume,
+            )
+            if not saved:
+                raise SystemExit("Intraday close uncertainty latch persistence failed")
+            logger.critical(f"[CLOSE HALT] {symbol} #{ticket}: {outcome.reason}; new entries halted")
+            return False
+
+        profit = 0.0
+        try:
+            deals = mt5.history_deals_get(ticket=outcome.deal_ticket)
+            if deals and len(deals) == 1:
+                profit = float(getattr(deals[0], 'profit', 0.0) or 0.0)
+        except Exception as e:
+            logger.error(f"Error fetching close profit: {e}")
+
+        close_price = float(outcome.fill_price or price)
+        logger.info(f"[OK] Broker-confirmed close: {symbol} | Ticket: {ticket}")
+        _pi = state.open_positions.get(ticket)
+        if _pi:
+            _attribute_and_log_exit(int(ticket), _pi, close_price, profit)
+        db_manager.update_trade_close(int(ticket), close_price, profit, "Intraday_Close")
+        if ticket in state.open_positions:
+            pos_info = state.open_positions[ticket]
+            portfolio_manager.remove_exposure(symbol, pos_info.get('risk_pct', 0.0))
+            del state.open_positions[ticket]
+        state.position_open_times.pop(ticket, None)
+        return True
     except Exception as e:
         logger.error(f"Error closing position: {e}")
         return False
