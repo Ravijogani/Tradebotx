@@ -3482,6 +3482,21 @@ def place_intraday_trade(signal: Dict, account_equity: float):
             logger.warning(f"[RISK VETO] {symbol}: execution-time sizing exceeds risk cap "
                            f"({actual_risk_percent:.3f}%).")
             return False
+
+        # Recheck the complete account book against the final execution-time
+        # tick and broker-normalised volume. validate_trade_risk() is an early
+        # veto; this second check is the authoritative pre-send reservation
+        # performed while the per-account execution lock is held.
+        _account_ok, _account_reason = risk_limits.check_account_exposure(
+            mt5, symbol, direction, actual_risk_percent,
+            config.MAX_CONCURRENT_TRADES,
+            risk_limits.PLATFORM_MAX_DAILY_LOSS_PERCENT,
+            account_equity=account_equity,
+        )
+        if not _account_ok:
+            logger.warning(f"[INTRADAY ACCOUNT RISK VETO] {symbol}: {_account_reason}")
+            return False
+
         risk_percent = actual_risk_percent
         # validate_trade_risk() rejects zero-volume projections before this
         # point; never round an unaffordable request up to broker min_lot.
