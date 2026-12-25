@@ -76,7 +76,7 @@ serve(async (req) => {
       ) {
         throw new Error('Bot-manager URL must be HTTPS and must not contain embedded credentials, query strings or fragments.');
       }
-      parsedManagerUrl.pathname = `${parsedManagerUrl.pathname.replace(/\\/+$/, '')}/bot/stop`;
+      parsedManagerUrl.pathname = `${parsedManagerUrl.pathname.replace(/\/+$/, '')}/bot/stop`;
       stopEndpoint = parsedManagerUrl.toString();
     } catch (urlError) {
       const detail = urlError instanceof Error ? urlError.message : String(urlError);
