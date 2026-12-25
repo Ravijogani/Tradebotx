@@ -1612,7 +1612,10 @@ class SupabaseTradeDB:
         data = []
         def fetch():
             nonlocal data
-            res = supabase.table('trades').select('*').eq('user_id', USER_ID).eq('status', 'open').execute()
+            res = (supabase.table('trades').select('*')
+                   .eq('user_id', USER_ID)
+                   .eq('strategy_id', STRATEGY_ID)
+                   .eq('status', 'open').execute())
             data = res.data if res.data else []
 
         db_loaded = self._retry_operation("Restore State", fetch)
