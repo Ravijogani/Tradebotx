@@ -173,15 +173,17 @@ def confirm_bot_started(supabase, user_id: str, strategy_id: str,
     # checked by the caller before we get here.
     claimable = ('starting', 'stopped')
     try:
-        res = (supabase.table('user_strategies')
-               .update({'is_running': True,
-                        'status': 'running',
-                        'bot_pid': pid,
-                        'stopped_at': None})
-               .eq('user_id', user_id)
-               .eq('strategy_id', strategy_id)
-               .in_('status', list(claimable))
-               .execute())
+        query = (supabase.table('user_strategies')
+                 .update({'is_running': True,
+                          'status': 'running',
+                          'bot_pid': pid,
+                          'stopped_at': None})
+                 .eq('user_id', user_id)
+                 .eq('strategy_id', strategy_id))
+        expected_account_id = os.getenv('MT5_ACCOUNT_ID')
+        if expected_account_id:
+            query = query.eq('mt5_account_id', expected_account_id)
+        res = query.in_('status', list(claimable)).execute()
     except Exception:
         # Fail OPEN, consistent with the rest of this module: if we cannot
         # write the confirmation we must NOT refuse to trade. The startup
@@ -301,7 +303,7 @@ def check_remote_stop(supabase, user_id: str, strategy_id: str,
 
     try:
         res = (supabase.table('user_strategies')
-               .select('is_running,status')
+               .select('is_running,status,mt5_account_id')
                .eq('user_id', user_id)
                .eq('strategy_id', strategy_id)
                .limit(1)
@@ -312,6 +314,14 @@ def check_remote_stop(supabase, user_id: str, strategy_id: str,
     rows = res.data or []
     if not rows:
         return None  # no row yet: see docstring, don't infer a stop
+
+    expected_account_id = os.getenv('MT5_ACCOUNT_ID')
+    if expected_account_id and str(rows[0].get('mt5_account_id') or '') != expected_account_id:
+        return StopSignal(
+            reason='account_binding_mismatch',
+            detail=('This worker is bound to a different MT5 vault account than the '
+                    'user_strategies record. Trading is stopped to prevent account drift.'),
+        )
 
     if rows[0].get('is_running') is True:
         _confirmed_running.add(key)   # latch: later falses are authoritative
