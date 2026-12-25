@@ -415,6 +415,129 @@ def test_account_execution_guard_serializes_separate_processes(tmp_path):
     assert second.exitcode == 0
 
 
+class FakeCloseMT5:
+    TRADE_RETCODE_DONE = 10009
+    TRADE_RETCODE_DONE_PARTIAL = 10010
+    TRADE_RETCODE_REJECT = 10006
+    DEAL_ENTRY_OUT = 1
+    DEAL_ENTRY_OUT_BY = 3
+
+    def __init__(self, deals=None, positions=None, raise_history=False, raise_positions=False):
+        self.deals = deals
+        self.positions = positions
+        self.raise_history = raise_history
+        self.raise_positions = raise_positions
+
+    def history_deals_get(self, ticket):
+        if self.raise_history:
+            raise RuntimeError("history unavailable")
+        return self.deals
+
+    def positions_get(self, ticket):
+        if self.raise_positions:
+            raise RuntimeError("position lookup unavailable")
+        return self.positions
+
+
+def _close_result(retcode=10009, order=300, deal=400):
+    return SimpleNamespace(retcode=retcode, order=order, deal=deal)
+
+
+def _close_deal(position_id=200, volume=0.1, entry=1):
+    return SimpleNamespace(position_id=position_id, symbol="EURUSD", magic=1234,
+                           volume=volume, price=1.2345, entry=entry)
+
+
+def _close_position(ticket=200, volume=0.1):
+    return SimpleNamespace(ticket=ticket, symbol="EURUSD", magic=1234, volume=volume)
+
+
+def test_close_reconciliation_confirms_full_requested_partial_exit():
+    from execution_reconciliation import reconcile_close_order_result
+    outcome = reconcile_close_order_result(
+        FakeCloseMT5(deals=[_close_deal()], positions=[_close_position(volume=0.1)]),
+        _close_result(), 200, "EURUSD", 1234, requested_volume=0.1,
+        prior_position_volume=0.2,
+    )
+    assert outcome.status == ExecutionStatus.FILLED
+    assert outcome.filled_volume == 0.1
+    assert outcome.position_ticket == 200
+
+
+def test_close_reconciliation_confirms_broker_partial_fill_and_remaining_volume():
+    from execution_reconciliation import reconcile_close_order_result
+    outcome = reconcile_close_order_result(
+        FakeCloseMT5(deals=[_close_deal(volume=0.05)],
+                     positions=[_close_position(volume=0.15)]),
+        _close_result(retcode=10010), 200, "EURUSD", 1234,
+        requested_volume=0.1, prior_position_volume=0.2,
+    )
+    assert outcome.status == ExecutionStatus.PARTIALLY_FILLED
+    assert outcome.filled_volume == 0.05
+
+
+def test_close_reconciliation_accepts_confirmed_full_position_exit():
+    from execution_reconciliation import reconcile_close_order_result
+    outcome = reconcile_close_order_result(
+        FakeCloseMT5(deals=[_close_deal(volume=0.1)], positions=[]),
+        _close_result(), 200, "EURUSD", 1234,
+        requested_volume=0.1, prior_position_volume=0.1,
+    )
+    assert outcome.status == ExecutionStatus.FILLED
+
+
+def test_close_reconciliation_never_guesses_unknown_or_missing_deal():
+    from execution_reconciliation import reconcile_close_order_result
+    unknown = reconcile_close_order_result(
+        FakeCloseMT5(), None, 200, "EURUSD", 1234, 0.1, 0.1
+    )
+    assert unknown.status == ExecutionStatus.UNRECONCILED
+    missing = reconcile_close_order_result(
+        FakeCloseMT5(deals=None), _close_result(), 200, "EURUSD", 1234, 0.1, 0.1
+    )
+    assert missing.status == ExecutionStatus.UNRECONCILED
+
+
+def test_close_reconciliation_validates_deal_identity_and_close_entry():
+    from execution_reconciliation import reconcile_close_order_result
+    for deal in (
+        _close_deal(position_id=201),
+        _close_deal(entry=0),
+        SimpleNamespace(position_id=200, symbol="GBPUSD", magic=1234,
+                         volume=0.1, price=1.2, entry=1),
+        SimpleNamespace(position_id=200, symbol="EURUSD", magic=9999,
+                         volume=0.1, price=1.2, entry=1),
+    ):
+        outcome = reconcile_close_order_result(
+            FakeCloseMT5(deals=[deal], positions=[]), _close_result(),
+            200, "EURUSD", 1234, 0.1, 0.1,
+        )
+        assert outcome.status == ExecutionStatus.UNRECONCILED
+
+
+def test_close_reconciliation_checks_exact_remaining_position_volume():
+    from execution_reconciliation import reconcile_close_order_result
+    mismatch = reconcile_close_order_result(
+        FakeCloseMT5(deals=[_close_deal()], positions=[_close_position(volume=0.15)]),
+        _close_result(), 200, "EURUSD", 1234, 0.1, 0.2,
+    )
+    missing = reconcile_close_order_result(
+        FakeCloseMT5(deals=[_close_deal()], positions=[]),
+        _close_result(), 200, "EURUSD", 1234, 0.1, 0.2,
+    )
+    assert mismatch.status == ExecutionStatus.UNRECONCILED
+    assert missing.status == ExecutionStatus.UNRECONCILED
+
+
+def test_close_reconciliation_explicit_reject_is_not_retried_as_fill():
+    from execution_reconciliation import reconcile_close_order_result
+    outcome = reconcile_close_order_result(
+        FakeCloseMT5(), _close_result(retcode=10006),
+        200, "EURUSD", 1234, 0.1, 0.1,
+    )
+    assert outcome.status == ExecutionStatus.REJECTED
+
+
 if __name__ == "__main__":
     tests = [value for name, value in globals().copy().items()
              if name.startswith("test_") and callable(value)]
