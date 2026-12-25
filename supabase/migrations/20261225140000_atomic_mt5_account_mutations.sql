@@ -41,7 +41,6 @@ SET search_path = public, pg_temp
 AS $function$
 DECLARE
   v_user_id uuid := auth.uid();
-  v_active_count integer;
   v_make_primary boolean;
   v_account record;
 BEGIN
@@ -60,11 +59,13 @@ BEGIN
 
   PERFORM pg_advisory_xact_lock(hashtextextended(v_user_id::text, 0));
 
-  SELECT count(*) INTO v_active_count
-  FROM public.user_mt5_accounts
-  WHERE user_id = v_user_id AND is_active IS TRUE;
-
-  v_make_primary := COALESCE(p_is_primary, false) OR v_active_count = 0;
+  v_make_primary := COALESCE(p_is_primary, false) OR NOT EXISTS (
+    SELECT 1
+    FROM public.user_mt5_accounts
+    WHERE user_id = v_user_id
+      AND is_active IS TRUE
+      AND is_primary IS TRUE
+  );
   IF v_make_primary THEN
     UPDATE public.user_mt5_accounts
     SET is_primary = false
@@ -193,7 +194,7 @@ BEGIN
       AND mt5_account_id = p_account_id
       AND (
         is_running IS TRUE
-        OR status IN ('starting', 'running', 'stopping')
+        OR status IN ('starting', 'running', 'stopping', 'crashed')
       )
   ) THEN
     RAISE EXCEPTION 'Stop all strategies using this MT5 account before deactivating it';
@@ -254,7 +255,7 @@ BEGIN
       AND mt5_account_id = p_account_id
       AND (
         is_running IS TRUE
-        OR status IN ('starting', 'running', 'stopping')
+        OR status IN ('starting', 'running', 'stopping', 'crashed')
       )
   ) THEN
     RAISE EXCEPTION 'Stop all strategies using this MT5 account before deleting it';
