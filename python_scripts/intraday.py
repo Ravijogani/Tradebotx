@@ -4423,36 +4423,51 @@ def recover_existing_positions():
     return not recovery_halt
 
 def check_session_based_exits():
-    """Close positions before session closes"""
+    """Close only this strategy's positions before configured session closes.
+
+    Multiple strategy workers can share one MT5 account. A broad positions_get()
+    result must never let this worker close another strategy's exposure.
+    """
     if not state.last_session_close_check or (datetime.now(timezone.utc) - state.last_session_close_check).total_seconds() > 300:
         current_hour = datetime.now(timezone.utc).hour
-        
+
+        def close_owned_positions(session_name: str) -> None:
+            try:
+                positions = mt5.positions_get()
+            except Exception as exc:
+                logger.error(f"[FINISH] {session_name} position query failed ({type(exc).__name__}); no positions closed")
+                return
+            if positions is None:
+                logger.error(f"[FINISH] {session_name} position query unavailable; no positions closed")
+                return
+            owned_positions = [pos for pos in positions if getattr(pos, "magic", None) == MAGIC_NUMBER]
+            if owned_positions:
+                logger.info(f"[FINISH] {session_name} close - closing {len(owned_positions)} owned position(s)")
+            for pos in owned_positions:
+                close_position(pos)
+
         if config.AUTO_CLOSE_BEFORE_LONDON_CLOSE and current_hour == config.LONDON_CLOSE_HOUR:
-            positions = mt5.positions_get()
-            if positions:
-                logger.info("[FINISH] London close - closing all positions")
-                for pos in positions:
-                    close_position(pos)
-        
+            close_owned_positions("London")
+
         if config.AUTO_CLOSE_BEFORE_NY_CLOSE and current_hour == config.NY_CLOSE_HOUR:
-            positions = mt5.positions_get()
-            if positions:
-                logger.info("[FINISH] NY close - closing all positions")
-                for pos in positions:
-                    close_position(pos)
-        
+            close_owned_positions("New York")
+
         state.last_session_close_check = datetime.now(timezone.utc)
 
 def update_closed_trades():
-    """Update closed trades in database"""
+    """Update only this strategy's closed trades in database/state."""
     try:
         from_date = datetime.now(timezone.utc) - timedelta(hours=1)
         deals = mt5.history_deals_get(from_date, datetime.now(timezone.utc))
-        
+
         if not deals:
             return
-        
+
         for deal in deals:
+            # Account history is shared by every worker on the same MT5
+            # login. Ignore deals owned by other strategy magic numbers.
+            if getattr(deal, "magic", None) != MAGIC_NUMBER:
+                continue
             if deal.entry == mt5.DEAL_ENTRY_OUT:
                 profit = deal.profit
                 state.daily_pnl += profit
