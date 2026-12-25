@@ -89,6 +89,8 @@ def test_strategy_start_uses_database_owned_atomic_slot_reservation():
     assert "trial_ends_at" in RESERVATION
     assert "p_mt5_account_id: mt5AccountId" in START
     assert "mt5_account_id uuid" in RESERVATION
+    assert "mt5_account_snapshot jsonb" in RESERVATION
+    assert "jsonb_build_object(" in RESERVATION
     assert "public.user_mt5_accounts" in RESERVATION
     assert "is_primary IS TRUE" in RESERVATION
     assert "is_active IS TRUE" in RESERVATION
