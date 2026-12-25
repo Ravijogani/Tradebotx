@@ -3984,47 +3984,22 @@ def manage_intraday_positions():
                     # Price is within 10% of TP1 -- close half
                     close_half_volume = round(pos.volume / 2.0, 2)
                     if close_half_volume >= 0.01:
-                        req_partial = {
-                            "action":      mt5.TRADE_ACTION_DEAL,
-                            "symbol":      symbol,
-                            "volume":      close_half_volume,
-                            "type":        mt5.ORDER_TYPE_SELL if pos.type == 0 else mt5.ORDER_TYPE_BUY,
-                            "price":       current_price,
-                            "position":    ticket,
-                            "deviation":   20,
-                            "magic":       MAGIC_NUMBER,
-                            "comment":     "PartialTP",
-                            "type_filling": mt5.ORDER_FILLING_IOC,
-                        }
-                        sym_info_p = mt5.symbol_info(symbol)
-                        if sym_info_p:
-                            mode_p = sym_info_p.filling_mode
-                            req_partial["type_filling"] = (
-                                mt5.ORDER_FILLING_FOK if mode_p & 1 else
-                                mt5.ORDER_FILLING_IOC if mode_p & 2 else
-                                mt5.ORDER_FILLING_RETURN
-                            )
-                        res_p = mt5.order_send(req_partial)
-                        _done_partial = getattr(mt5, 'TRADE_RETCODE_DONE_PARTIAL', 10010)
-                        if res_p and res_p.retcode in (mt5.TRADE_RETCODE_DONE, _done_partial):
+                        if close_intraday_partial_position(pos, close_half_volume):
                             pos_info['partial_closed'] = True
-                            _filled_partial = float(getattr(res_p, 'volume', 0.0) or close_half_volume)
-                            _partial_status = "partially filled" if res_p.retcode == _done_partial else "filled"
                             logger.info(
-                                f"[PARTIAL TP] {symbol}: {_partial_status} {_filled_partial:.4f} "
-                                f"of requested {close_half_volume:.4f} lots at {current_price:.5f} "
-                                f"(R={r_multiple:.1f})"
+                                f"[PARTIAL TP] {symbol}: broker confirmed {close_half_volume:.4f} "
+                                f"lots closed at {current_price:.5f} (R={r_multiple:.1f})"
                             )
-                            # Move SL to breakeven after partial close
+                            # Move SL to breakeven only after the requested partial close is confirmed.
                             if not pos_info.get('breakeven_done'):
                                 if modify_position_sl(pos, entry_price):
                                     pos_info['stop_loss'] = entry_price
                                     pos_info['breakeven_done'] = True
                                     _record_management(pos_info, 'moved_to_breakeven',
-                                                       'stop moved to breakeven after a partial close',
+                                                       'stop moved to breakeven after a confirmed partial close',
                                                        trigger_r=round(r_multiple, 2))
                         else:
-                            logger.warning(f"[PARTIAL TP] {symbol}: partial close failed retcode={res_p.retcode if res_p else 'None'}")
+                            logger.warning(f"[PARTIAL TP] {symbol}: close not confirmed; no state transition recorded")
 
         # 4. === EXIT INTELLIGENCE & RUNNER LOGIC ===
         if ticket in state.position_open_times:
@@ -4201,6 +4176,87 @@ def modify_position_sl(position, new_sl: float) -> bool:
         raise
     except Exception as e:
         logger.error(f"[ERROR] Exception modifying SL: {e}")
+        return False
+
+
+@serialized_account_execution
+def close_intraday_partial_position(position, requested_volume: float) -> bool:
+    """Submit a partial close only after exact deal and remaining-volume verification."""
+    ticket, symbol = int(position.ticket), str(position.symbol)
+    try:
+        positions = mt5.positions_get(ticket=ticket)
+        if positions is None or len(positions) != 1:
+            reason = "position unavailable or ambiguous before intraday partial close"
+            state.execution_uncertain = True
+            if not write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER,
+                                         symbol, reason):
+                raise SystemExit("Intraday partial-close preflight latch persistence failed")
+            logger.critical(f"[CLOSE HALT] {symbol} #{ticket}: {reason}; new entries halted")
+            return False
+        live = positions[0]
+        if getattr(live, "magic", None) != MAGIC_NUMBER or live.symbol != symbol:
+            logger.error(f"[CLOSE] Refusing partial close for mismatched position {ticket}")
+            return False
+        requested, prior_volume = float(requested_volume), float(live.volume)
+        symbol_info = mt5.symbol_info(symbol)
+        min_volume = float(getattr(symbol_info, "volume_min", 0.01) or 0.01) if symbol_info else 0.01
+        if (not math.isfinite(requested) or requested < min_volume
+                or not math.isfinite(prior_volume) or requested > prior_volume + 1e-9):
+            logger.warning(f"[CLOSE] Invalid partial volume {requested} for {symbol} live={prior_volume}")
+            return False
+        tick = mt5.symbol_info_tick(symbol)
+        if tick is None:
+            logger.warning(f"[CLOSE] No quote for {symbol}; partial close not submitted")
+            return False
+        price = tick.bid if live.type == mt5.POSITION_TYPE_BUY else tick.ask
+        if not math.isfinite(float(price)) or float(price) <= 0:
+            logger.warning(f"[CLOSE] Invalid quote for {symbol}; partial close not submitted")
+            return False
+        filling = mt5.ORDER_FILLING_IOC
+        if symbol_info:
+            mode = symbol_info.filling_mode
+            filling = (
+                mt5.ORDER_FILLING_FOK if mode & 1 else
+                mt5.ORDER_FILLING_IOC if mode & 2 else
+                mt5.ORDER_FILLING_RETURN
+            )
+        request = {
+            "action": mt5.TRADE_ACTION_DEAL, "symbol": symbol,
+            "volume": requested,
+            "type": mt5.ORDER_TYPE_SELL if live.type == mt5.POSITION_TYPE_BUY else mt5.ORDER_TYPE_BUY,
+            "price": price, "position": ticket, "deviation": 20,
+            "magic": MAGIC_NUMBER, "comment": "PartialTP",
+            "type_filling": filling,
+        }
+        result = mt5.order_send(request)
+        outcome = reconcile_close_order_result(
+            mt5, result, ticket, symbol, MAGIC_NUMBER, requested, prior_volume
+        )
+        if outcome.status == ExecutionStatus.FILLED:
+            logger.info(
+                f"[PARTIAL TP] {symbol} #{ticket}: broker confirmed {outcome.filled_volume:.4f} "
+                f"closed; remaining={outcome.remaining_volume}"
+            )
+            return True
+        if outcome.status == ExecutionStatus.REJECTED:
+            logger.warning(f"[PARTIAL TP] Explicit broker rejection for {symbol} #{ticket}: {outcome.reason}")
+            return False
+        state.execution_uncertain = True
+        if not write_execution_latch(
+            DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, symbol,
+            f"intraday partial close unresolved; do not retry: {outcome.reason}",
+            outcome.order_ticket, outcome.deal_ticket, outcome.filled_volume,
+        ):
+            raise SystemExit("Intraday partial-close uncertainty latch persistence failed")
+        logger.critical(
+            f"[CLOSE HALT] {symbol} #{ticket}: {outcome.reason}; "
+            f"remaining={outcome.remaining_volume}; new entries halted"
+        )
+        return False
+    except SystemExit:
+        raise
+    except Exception as exc:
+        logger.error(f"[PARTIAL TP] {symbol} #{ticket} failed: {exc}")
         return False
 
 @serialized_account_execution
