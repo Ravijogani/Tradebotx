@@ -6705,6 +6705,24 @@ def manage_all_positions():
                 state.open_positions[ticket] = {'params': {}}
             params = state.open_positions[ticket]['params']
 
+            # A broker position without an SL is not safely protected. Do not
+            # invent an R-distance or run trailing logic from a placeholder.
+            if not sl or float(sl) <= 0:
+                state.execution_uncertain = True
+                _missing = getattr(state, '_missing_sl_tickets', set())
+                if ticket not in _missing:
+                    _missing.add(ticket)
+                    state._missing_sl_tickets = _missing
+                    if not write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER,
+                                                 symbol, f"hybrid position {ticket} has no broker-side stop loss"):
+                        raise SystemExit("Hybrid missing-stop latch persistence failed")
+                    logger.critical(f"[RECOVERY HALT] Position {ticket} has no broker-side stop loss; manual review required")
+                    send_telegram_notification(
+                        f"⚠️ <b>Position protection needs review</b>\n{symbol} #{ticket} has no broker-side stop loss. "
+                        "New entries are halted; set/verify protection manually."
+                    )
+                continue
+
             # === UPDATE RUNNING P&L IN DASHBOARD (throttled to 5s/ticket) ===
             try:
                 if not hasattr(manage_all_positions, '_last_pnl_push'):
