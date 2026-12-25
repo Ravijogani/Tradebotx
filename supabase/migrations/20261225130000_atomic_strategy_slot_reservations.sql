@@ -3,7 +3,8 @@
 -- by the browser, so concurrent start requests cannot oversubscribe a plan.
 
 ALTER TABLE public.user_strategies
-  ADD COLUMN IF NOT EXISTS start_reservation_token uuid;
+  ADD COLUMN IF NOT EXISTS start_reservation_token uuid,
+  ADD COLUMN IF NOT EXISTS start_reservation_consumed_at timestamptz;
 
 CREATE OR REPLACE FUNCTION public.reserve_strategy_slot(p_strategy_id uuid)
 RETURNS jsonb
@@ -99,6 +100,10 @@ BEGIN
       RAISE EXCEPTION 'This strategy is already running or stopping';
     END IF;
     IF v_existing.status = 'starting'
+       AND v_existing.start_reservation_consumed_at IS NOT NULL THEN
+      RAISE EXCEPTION 'This strategy start was already dispatched; wait for worker reconciliation';
+    END IF;
+    IF v_existing.status = 'starting'
        AND v_existing.started_at IS NOT NULL
        AND v_existing.started_at > now() - interval '2 minutes' THEN
       RAISE EXCEPTION 'This strategy is already starting; wait for startup reconciliation';
@@ -122,11 +127,11 @@ BEGIN
 
   INSERT INTO public.user_strategies (
     user_id, strategy_id, is_running, status, started_at,
-    stopped_at, bot_pid, start_reservation_token
+    stopped_at, bot_pid, start_reservation_token, start_reservation_consumed_at
   )
   VALUES (
     v_user_id, p_strategy_id, false, 'starting', now(),
-    NULL, NULL, v_reservation_token
+    NULL, NULL, v_reservation_token, NULL
   )
   ON CONFLICT (user_id, strategy_id)
   DO UPDATE SET
@@ -135,7 +140,8 @@ BEGIN
     started_at = now(),
     stopped_at = NULL,
     bot_pid = NULL,
-    start_reservation_token = EXCLUDED.start_reservation_token
+    start_reservation_token = EXCLUDED.start_reservation_token,
+    start_reservation_consumed_at = NULL
   WHERE user_strategies.is_running IS NOT TRUE
     AND COALESCE(user_strategies.status, '') NOT IN ('running', 'stopping')
     AND (
@@ -180,7 +186,8 @@ BEGIN
   PERFORM pg_advisory_xact_lock(hashtextextended(v_user_id::text, 0));
 
   UPDATE public.user_strategies
-  SET start_reservation_token = NULL
+  SET start_reservation_token = NULL,
+      start_reservation_consumed_at = now()
   WHERE user_id = v_user_id
     AND strategy_id = p_strategy_id
     AND start_reservation_token = p_reservation_token
