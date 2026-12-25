@@ -99,7 +99,7 @@ import session_opens
 import midnight_sd
 import decision_journal as dj
 import risk_limits
-from execution_reconciliation import (ExecutionStatus, classify_market_order_result, reconcile_market_order_position, reconcile_pending_order_activation, read_execution_latch, write_execution_latch, reconcile_close_order_result, serialized_account_execution)
+from execution_reconciliation import (ExecutionStatus, classify_market_order_result, reconcile_market_order_position, reconcile_pending_order_activation, read_execution_latch, write_execution_latch, reconcile_close_order_result, reconcile_position_protection, serialized_account_execution)
 import structure_tools as st
 from datetime import datetime, timezone, timedelta
 from typing import Dict, List, Optional, Tuple, Any
@@ -6486,43 +6486,71 @@ def get_structural_sl_tp(symbol: str, direction: str, df_m5, df_m15, df_h1,
         return {}
 
 
+@serialized_account_execution
 def modify_position(ticket: int, sl: float, tp: float, max_retries: int = 3) -> bool:
-    """
-    Modify SL/TP with retry logic.
-
-    "No changes" is treated as SUCCESS, not failure. MT5 returns
-    TRADE_RETCODE_NO_CHANGES when the requested SL/TP already equal the
-    current ones -- the position is exactly where the caller wants it, which
-    is the desired end state. Retrying cannot change that.
-
-    Before this, such a request logged three WARNINGs and slept 0.5s between
-    each, so every management cycle for that position burned 1.5 seconds and
-    filled the log with failures that were not failures. Worse, it buried the
-    real ones: a genuine rejection (invalid stops, market closed, position
-    gone) looked identical to a no-op.
-    """
-    _NO_CHANGES = getattr(mt5, 'TRADE_RETCODE_NO_CHANGES', 10025)
-    for i in range(max_retries):
+    """Modify SL/TP only after the exact broker position confirms the requested state."""
+    for attempt in range(max(1, int(max_retries))):
         try:
+            positions = mt5.positions_get(ticket=ticket)
+            if positions is None or len(positions) != 1:
+                reason = "live position unavailable or ambiguous before SL/TP modification"
+                state.execution_uncertain = True
+                if not write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER,
+                                             "PROTECTION", reason):
+                    raise SystemExit("Hybrid protection preflight latch persistence failed")
+                logger.critical(f"[PROTECTION HALT] #{ticket}: {reason}; new entries halted")
+                return False
+            live = positions[0]
+            if getattr(live, "magic", None) != MAGIC_NUMBER:
+                logger.error(f"[PROTECTION] Refusing modification of position {ticket} owned by another strategy")
+                return False
+            try:
+                desired_sl, desired_tp = float(sl), float(tp)
+                previous_sl, previous_tp = float(live.sl or 0.0), float(live.tp or 0.0)
+            except (TypeError, ValueError, OverflowError):
+                logger.error(f"[PROTECTION] Invalid SL/TP values for position {ticket}")
+                return False
+            if (not math.isfinite(desired_sl) or not math.isfinite(desired_tp)
+                    or desired_sl < 0 or desired_tp < 0):
+                logger.error(f"[PROTECTION] Non-finite or negative SL/TP for position {ticket}")
+                return False
+
             request = {
-                "action": mt5.TRADE_ACTION_SLTP,
-                "position": ticket,
-                "sl": sl,
-                "tp": tp
+                "action": mt5.TRADE_ACTION_SLTP, "position": ticket,
+                "symbol": live.symbol, "sl": desired_sl, "tp": desired_tp,
             }
             result = mt5.order_send(request)
-            if result and result.retcode == mt5.TRADE_RETCODE_DONE:
+            outcome = reconcile_position_protection(
+                mt5, result, int(ticket), live.symbol, MAGIC_NUMBER,
+                desired_sl, desired_tp, previous_sl, previous_tp,
+            )
+            if outcome.status == ExecutionStatus.FILLED:
                 return True
-            if result and result.retcode == _NO_CHANGES:
-                logger.debug(f"[MODIFY] {ticket}: already at the requested SL/TP -- nothing to do")
-                return True
+            if outcome.status in (ExecutionStatus.REJECTED, ExecutionStatus.NOT_APPLIED):
+                logger.warning(
+                    f"[PROTECTION] SL/TP update not applied for #{ticket} "
+                    f"(attempt {attempt + 1}/{max_retries}): {outcome.reason}"
+                )
+                if attempt < max_retries - 1:
+                    time.sleep(0.5)
+                    continue
+                return False
 
-            logger.warning(f"Modify failed for {ticket} (Attempt {i+1}/{max_retries}): {result.comment if result else 'Unknown'}")
-            time.sleep(0.5)
-            
+            state.execution_uncertain = True
+            _saved = write_execution_latch(
+                DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, live.symbol,
+                f"hybrid SL/TP protection unresolved: {outcome.reason}",
+            )
+            if not _saved:
+                raise SystemExit("Hybrid protection uncertainty latch persistence failed")
+            logger.critical(f"[PROTECTION HALT] #{ticket}: {outcome.reason}; new entries halted")
+            return False
+        except SystemExit:
+            raise
         except Exception as e:
             logger.error(f"Error modifying position {ticket}: {e}")
-    
+            return False
+
     return False
 
 @serialized_account_execution
