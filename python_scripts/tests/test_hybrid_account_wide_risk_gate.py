@@ -77,6 +77,17 @@ class HybridAccountWideRiskGateTests(unittest.TestCase):
         self.assertLess(body.index("_swappy_projected_loss = mt5.order_calc_profit("),
                         body.index("portfolio_risk_gates_allow("))
 
+    def test_aox_and_swappy_entry_functions_are_serialized(self):
+        for function_name in ("execute_aox_layer", "place_swappy_pending_order"):
+            node = next(
+                item for item in TREE.body
+                if isinstance(item, ast.FunctionDef) and item.name == function_name
+            )
+            decorators = {
+                getattr(decorator, "id", None) for decorator in node.decorator_list
+            }
+            self.assertIn("serialized_account_execution", decorators, function_name)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
