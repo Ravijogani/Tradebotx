@@ -9166,7 +9166,7 @@ def weekend_state(now_ny: Optional[datetime] = None) -> str:
 
 
 @serialized_account_execution
-def order_delete_compat(ticket) -> bool:
+def order_delete_compat(ticket, close_if_activated: bool = False) -> bool:
     """Cancel a pending order only after broker history proves no fill remains."""
     try:
         order_id = int(ticket)
@@ -9252,17 +9252,23 @@ def order_delete_compat(ticket) -> bool:
         logger.info(f"[CANCEL] Broker history confirms pending order #{order_id} ended without a fill")
         return True
     if outcome.status == ExecutionStatus.FILLED and outcome.position_ticket:
-        try:
-            positions = mt5.positions_get(ticket=outcome.position_ticket)
-        except Exception:
-            positions = None
-        if positions and len(positions) == 1:
-            logger.warning(
-                f"[CANCEL] Order #{order_id} activated during cancellation; "
-                f"closing resulting position #{outcome.position_ticket}"
+        if close_if_activated:
+            try:
+                positions = mt5.positions_get(ticket=outcome.position_ticket)
+            except Exception:
+                positions = None
+            if positions and len(positions) == 1:
+                logger.warning(
+                    f"[CANCEL] Order #{order_id} activated during weekend flatten; "
+                    f"closing resulting position #{outcome.position_ticket}"
+                )
+                return close_position_safely(positions[0], "PendingCancelRace")
+            reason = "pending order activated but resulting live position could not be verified"
+        else:
+            reason = (
+                f"pending order #{order_id} activated during cancellation as position "
+                f"#{outcome.position_ticket}; retain strategy state for watcher reconciliation"
             )
-            return close_position_safely(positions[0], "PendingCancelRace")
-        reason = "pending order activated but resulting live position could not be verified"
     else:
         reason = f"pending-order cancellation unresolved: {outcome.reason}"
 
@@ -9319,7 +9325,7 @@ def flatten_for_weekend() -> int:
         for order in orders:
             if getattr(order, 'magic', None) != MAGIC_NUMBER:
                 continue
-            if order_delete_compat(order.ticket):
+            if order_delete_compat(order.ticket, close_if_activated=True):
                 closed += 1
                 logger.info(f"[WEEKEND] broker-confirmed cancellation {order.symbol} #{order.ticket}")
             else:
@@ -12360,8 +12366,10 @@ def check_swappy_expirations():
         cur  = tick.bid
         if info['direction'] == 'BUY' and cur < info['setup_low']:
             logger.info(f"[SWAPPY CANCEL] {sym} BUY invalidated @ {cur:.4f} < setup_low {info['setup_low']:.4f}")
-            order_delete_compat(ticket)
-            to_remove.append(ticket)
+            if order_delete_compat(ticket):
+                to_remove.append(ticket)
+            else:
+                logger.critical(f"[SWAPPY CANCEL] {sym} order #{ticket} unresolved; retaining watcher state")
         elif info['direction'] == 'SELL' and cur > info['setup_high']:
             logger.info(f"[SWAPPY CANCEL] {sym} SELL invalidated @ {cur:.4f} > setup_high {info['setup_high']:.4f}")
             order_delete_compat(ticket)
