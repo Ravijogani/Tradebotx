@@ -105,7 +105,7 @@ Deno.serve(async (req) => {
         ) {
           throw new Error("Bot-manager URL must be HTTPS and must not contain embedded credentials, query strings or fragments.");
         }
-        parsedManagerUrl.pathname = `${parsedManagerUrl.pathname.replace(/\\/+$/, "")}/bot/stop`;
+        parsedManagerUrl.pathname = `${parsedManagerUrl.pathname.replace(/\/+$/, "")}/bot/stop`;
         botManagerEndpoint = parsedManagerUrl.toString();
       } catch {
         signalErrors.push("Bot manager URL is invalid or not HTTPS; no control secret was sent");
