@@ -378,8 +378,9 @@ def test_account_execution_guard_fails_closed_without_identity():
                 pass
 
 
-def _account_lock_process_worker(lock_root, entered, release, label, hold):
+def _account_lock_process_worker(lock_root, entered, release, attempted, label, hold):
     from execution_reconciliation import account_execution_guard
+    attempted.set()
     with account_execution_guard(lock_root, 12345, "Demo-Server", timeout_seconds=5):
         entered.put(label)
         if hold:
@@ -397,18 +398,21 @@ def test_account_execution_guard_serializes_separate_processes():
         ctx = multiprocessing.get_context("spawn")
         entered = ctx.Queue()
         release_first = ctx.Event()
+        first_attempted, second_attempted = ctx.Event(), ctx.Event()
         first = ctx.Process(
             target=_account_lock_process_worker,
-            args=(lock_root, entered, release_first, "first", True),
+            args=(lock_root, entered, release_first, first_attempted, "first", True),
         )
         second = ctx.Process(
             target=_account_lock_process_worker,
-            args=(lock_root, entered, release_first, "second", False),
+            args=(lock_root, entered, release_first, second_attempted, "second", False),
         )
         first.start()
+        assert first_attempted.wait(5)
         assert entered.get(timeout=5) == "first"
         second.start()
-        time.sleep(0.25)
+        assert second_attempted.wait(5)
+        time.sleep(0.1)
         try:
             assert entered.get_nowait() is None
         except queue.Empty:
