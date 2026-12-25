@@ -1400,15 +1400,17 @@ def manage_open_positions() -> None:
 def recover_existing_positions() -> bool:
     """Recover only from a complete broker snapshot; preserve broker open time."""
     snapshot = read_strategy_exposure_snapshot(mt5, MAGIC_NUMBER)
-    if not snapshot.ok:
+    recovery_halt = not snapshot.ok
+    if recovery_halt:
         state.execution_uncertain = True
         if not write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER,
                                      "STARTUP_RECOVERY", snapshot.reason):
             raise SystemExit("Swing startup recovery latch persistence failed")
         logger.critical(f"[RECOVERY HALT] {snapshot.reason}; new entries disabled")
-        return False
 
-    recovery_halt = False
+    if not snapshot.positions_available:
+        logger.critical("[RECOVERY] Broker position state unavailable; no recovery assumptions made")
+        return False
     if snapshot.pending_orders:
         recovery_halt = True
         state.execution_uncertain = True
