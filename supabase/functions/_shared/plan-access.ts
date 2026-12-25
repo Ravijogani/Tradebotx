@@ -99,15 +99,25 @@ export async function assertStrategyAccess(
     throw new Error("Your plan has an invalid strategy limit. Trading is blocked for safety.");
   }
   if (maxStrategies >= 0) {
-    const { count, error: countError } = await client
+    const { data: strategyStates, error: countError } = await client
       .from("user_strategies")
-      .select("id", { count: "exact", head: true })
+      .select("id, is_running, status, started_at, start_reservation_token, start_reservation_consumed_at")
       .eq("user_id", userId)
-      .neq("strategy_id", strategyId)
-      .or("is_running.eq.true,status.in.(starting,running,stopping)");
+      .neq("strategy_id", strategyId);
 
     if (countError) throw new Error("Unable to verify active strategy limit: " + countError.message);
-    if ((count ?? 0) >= maxStrategies) {
+    const staleStartCutoff = now - 120_000;
+    const activeCount = (strategyStates ?? []).filter((row) => {
+      if (row.is_running || row.status === "running" || row.status === "stopping") return true;
+      if (row.status !== "starting") return false;
+      // A consumed reservation may already have reached the worker, so keep
+      // counting it until heartbeat/operator reconciliation changes status.
+      if (row.start_reservation_consumed_at || !row.start_reservation_token || !row.started_at) return true;
+      // Only an unconsumed reservation can expire automatically after two
+      // minutes; it is safe to retry because no worker dispatch was authorized.
+      return new Date(row.started_at).getTime() > staleStartCutoff;
+    }).length;
+    if (activeCount >= maxStrategies) {
       throw new Error(`Your ${plan.plan_type} plan allows ${maxStrategies} concurrent strategy(ies). Stop another bot or upgrade your plan.`);
     }
   }
