@@ -1661,8 +1661,8 @@ class SupabaseTradeDB:
         else:
             reason = ""
 
-        live_by_ticket = {int(pos.ticket): pos for pos in snapshot.positions} if snapshot.ok else {}
-        if snapshot.ok:
+        live_by_ticket = {int(pos.ticket): pos for pos in snapshot.positions} if snapshot.positions_available else {}
+        if snapshot.positions_available:
             for live in snapshot.positions:
                 if not live.sl or float(live.sl) <= 0:
                     recovery_halt = True
@@ -1681,7 +1681,7 @@ class SupabaseTradeDB:
             reason = "open-trade metadata could not be loaded from Supabase"
             logger.critical(f"[RECOVERY HALT] {reason}")
 
-        if db_loaded and snapshot.ok:
+        if db_loaded and snapshot.positions_available:
             for db_trade in data:
                 try:
                     ticket = int(db_trade.get('ticket'))
