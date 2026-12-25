@@ -379,6 +379,17 @@ def test_account_execution_guard_fails_closed_without_identity():
             pass
 
 
+def test_intraday_and_swing_full_close_paths_use_broker_reconciliation():
+    for filename in ("intraday.py", "structural_swing_pro.py"):
+        source = (ROOT / filename).read_text(encoding="utf-8")
+        start = source.index("def close_position(")
+        next_def = source.find("\ndef ", start + 10)
+        body = source[start: next_def if next_def >= 0 else len(source)]
+        assert "reconcile_close_order_result(" in body, filename
+        assert "write_execution_latch(" in body, filename
+        assert "@serialized_account_execution" in source[max(0, start - 50):start], filename
+
+
 def _account_lock_process_worker(lock_root, entered, release, attempted, label, hold):
     from execution_reconciliation import account_execution_guard
     attempted.set()
@@ -474,6 +485,7 @@ def test_close_reconciliation_confirms_full_requested_partial_exit():
     )
     assert outcome.status == ExecutionStatus.FILLED
     assert outcome.filled_volume == 0.1
+    assert outcome.remaining_volume == 0.1
     assert outcome.position_ticket == 200
 
 
@@ -487,6 +499,7 @@ def test_close_reconciliation_confirms_broker_partial_fill_and_remaining_volume(
     )
     assert outcome.status == ExecutionStatus.PARTIALLY_FILLED
     assert outcome.filled_volume == 0.05
+    assert outcome.remaining_volume == 0.15
 
 
 def test_close_reconciliation_accepts_confirmed_full_position_exit():
