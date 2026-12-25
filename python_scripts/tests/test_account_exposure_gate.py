@@ -138,6 +138,9 @@ def test_all_primary_engines_use_the_shared_account_gate():
     ):
         source = (ROOT / filename).read_text(encoding="utf-8")
         assert "risk_limits.check_account_exposure(" in source, filename
+    for filename in ("intraday.py", "structural_swing_pro.py"):
+        source = (ROOT / filename).read_text(encoding="utf-8")
+        assert "account_equity=account_equity" in source, filename
 
 
 if __name__ == "__main__":
