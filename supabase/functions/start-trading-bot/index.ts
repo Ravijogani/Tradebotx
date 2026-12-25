@@ -92,7 +92,10 @@ serve(async (req) => {
     // requests for different strategies cannot both consume the last slot.
     const { data: userStrategy, error: reservationError } = await supabaseClient.rpc(
       'reserve_strategy_slot',
-      { p_strategy_id: strategyId }
+      {
+        p_strategy_id: strategyId,
+        p_mt5_account_id: mt5AccountId,
+      }
     );
     if (reservationError) {
       console.error('Atomic strategy slot reservation failed:', reservationError);
