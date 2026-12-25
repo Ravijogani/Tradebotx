@@ -58,9 +58,11 @@ def test_free_plan_partner_broker_limit_is_enforced_by_worker_endpoint():
 
 
 def test_duplicate_start_requests_are_blocked_and_transitional_states_are_visible():
-    assert "existingState" in START
-    assert "existingState?.status === 'starting'" in START
-    assert "already starting" in START
+    # The former read-then-upsert check was race-prone. The database RPC now
+    # serializes starts and rejects duplicate/transitioning strategy states.
+    assert "reserve_strategy_slot" in START
+    assert "start_reservation_token" in RESERVATION
+    assert "already starting" in RESERVATION
     assert "isStrategyBusy" in STRATEGY_UI
     assert '"stopping"' in STRATEGY_UI
     assert "Starting" in STRATEGY_UI
