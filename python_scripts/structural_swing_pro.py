@@ -1300,12 +1300,18 @@ def manage_open_positions() -> None:
             state.open_positions[ticket] = pos_info
             state.position_open_times[ticket] = opened_at
             logger.warning(f"[RECOVERY] Newly visible strategy position {ticket} reconstructed from MT5")
-            if not pos.sl or float(pos.sl) <= 0:
-                state.execution_uncertain = True
+
+        if not pos.sl or float(pos.sl) <= 0:
+            state.execution_uncertain = True
+            _missing = getattr(state, '_missing_sl_tickets', set())
+            if ticket not in _missing:
+                _missing.add(ticket)
+                state._missing_sl_tickets = _missing
                 if not write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER,
                                              pos.symbol, f"activated position {ticket} has no broker-side stop loss"):
                     raise SystemExit("Swing asynchronous activation latch persistence failed")
                 logger.critical(f"[RECOVERY HALT] Position {ticket} has no broker-side stop loss")
+            continue
 
         symbol_name = pos.symbol
         direction = pos_info["direction"]
