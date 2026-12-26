@@ -894,11 +894,19 @@ def compare_strategy_exposure(snapshot: StrategyExposureSnapshot,
 
     def index_records(records, label):
         indexed = {}
+
+        def field(record, name, default=None):
+            # Supabase returns JSON objects (dicts), while broker adapters and
+            # unit tests commonly expose attribute-based MT5 records.
+            if isinstance(record, dict):
+                return record.get(name, default)
+            return getattr(record, name, default)
+
         for record in records or ():
-            ticket = _positive_int(getattr(record, "ticket", None))
-            symbol = getattr(record, "symbol", None)
+            ticket = _positive_int(field(record, "ticket"))
+            symbol = field(record, "symbol")
             try:
-                volume = float(getattr(record, "volume", 0.0) or 0.0)
+                volume = float(field(record, "volume", 0.0) or 0.0)
             except (TypeError, ValueError, OverflowError):
                 volume = 0.0
             if not ticket or not isinstance(symbol, str) or not symbol.strip():
