@@ -34,14 +34,14 @@ const features = [
   },
   {
     icon: Clock,
-    title: "24/7 Trade Monitoring",
-    description: "Continuous position tracking, automated execution, and real-time updates. Track open positions, closed trades, and performance metrics.",
+    title: "Bot & Position Monitoring",
+    description: "Monitor bot state, open positions, closed trades and performance updates while the worker and MT5 connection are available.",
     gradient: "from-rose-500 to-red-500",
   },
   {
     icon: Lock,
-    title: "Enterprise Security",
-    description: "AES-256-GCM encryption for MT5 credentials, secure payment processing with Razorpay, and comprehensive audit logging.",
+    title: "Credential & Access Security",
+    description: "Encrypted MT5 credential storage, server-side plan and strategy checks, Razorpay payment verification, and bot audit events.",
     gradient: "from-teal-500 to-cyan-500",
   },
   {
@@ -69,11 +69,11 @@ export const Features = () => {
               Built for
             </span>{" "}
             <span className="bg-gradient-to-r from-primary via-accent to-primary bg-clip-text text-transparent">
-              Professional Traders
+              MT5 Strategy Automation
             </span>
           </h2>
           <p className="text-base sm:text-lg md:text-xl text-muted-foreground max-w-3xl mx-auto leading-relaxed px-4">
-            Enterprise-grade tools and AI technology designed to give you an unfair advantage in the markets
+            Tools for connecting MT5 accounts, selecting eligible strategies, applying risk controls and monitoring bot activity
           </p>
         </div>
 
@@ -151,7 +151,7 @@ export const Features = () => {
 
         {/* Bottom CTA */}
         <div className="text-center mt-12 sm:mt-16 animate-fade-in px-4" style={{ animationDelay: '0.8s' }}>
-          <p className="text-sm sm:text-base text-muted-foreground mb-3 sm:mb-4">And many more features to supercharge your trading</p>
+          <p className="text-sm sm:text-base text-muted-foreground mb-3 sm:mb-4">Explore the available tools and strategy access included in each plan</p>
           <div className="flex justify-center gap-1.5 sm:gap-2">
             {[...Array(5)].map((_, i) => (
               <div key={i} className="w-1.5 h-1.5 sm:w-2 sm:h-2 rounded-full bg-primary/30"></div>

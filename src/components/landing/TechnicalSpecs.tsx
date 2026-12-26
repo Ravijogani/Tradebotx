@@ -4,62 +4,62 @@ import { Card } from "@/components/ui/card";
 const specs = [
   {
     icon: Cpu,
-    title: "AI Models & Technology",
+    title: "Decision Support",
     items: [
-      "Google Gemini 2.5 Pro for market analysis",
-      "Custom ML models trained on 10+ years of market data",
-      "Neural networks for pattern recognition",
-      "Real-time sentiment analysis from multiple sources"
+      "Rule-based strategy signals and market-context filters",
+      "Multi-timeframe price and volatility context where supported by each strategy",
+      "Optional AI-assisted review as a secondary input",
+      "AI output does not guarantee direction or profitability"
     ]
   },
   {
     icon: GitBranch,
-    title: "Trading Strategies",
+    title: "Trading Engines",
     items: [
-      "Mean Reversion: Identifies overbought/oversold conditions",
-      "Trend Following: Rides market momentum with trailing stops",
-      "Grid Trading: Places buy/sell orders at preset intervals",
-      "Arbitrage: Exploits price differences across exchanges"
+      "Scalping: hybrid_trading_bot_multiuser.py",
+      "Intraday: intraday.py",
+      "Structural swing: structural_swing_pro.py",
+      "Available setups are controlled by the strategy catalogue and plan"
     ]
   },
   {
     icon: Activity,
-    title: "Performance Metrics",
+    title: "MT5 Execution",
     items: [
-      "Average latency: <50ms execution time",
-      "98.7% system uptime (2024 YTD)",
-      "Backtested ROI: 34.2% annually (2020-2024)",
-      "Win rate: 68.3% across all strategies"
+      "MetaTrader 5 terminal integration",
+      "Broker-specific symbol, tick, contract and volume specifications",
+      "Order preflight checks and broker retcode handling",
+      "Position, pending-order and trade-history management"
     ]
   },
   {
     icon: Database,
-    title: "Data & Analytics",
+    title: "Platform Architecture",
     items: [
-      "Real-time tick data from MT5 feed",
-      "Historical data: 15+ years across 100+ pairs",
-      "50+ technical indicators (RSI, MACD, Bollinger, etc.)",
-      "Custom performance tracking & P&L reporting"
+      "React and TypeScript web dashboard",
+      "Supabase authentication, database and Edge Functions",
+      "Python bot manager and isolated strategy processes",
+      "Trade, status and account telemetry for dashboard monitoring"
     ]
   },
   {
     icon: Gauge,
-    title: "Risk Management",
+    title: "Risk Guardrails",
     items: [
-      "Configurable stop-loss & take-profit levels",
-      "Max drawdown protection (default 10%)",
-      "Position sizing based on Kelly Criterion",
-      "Dynamic risk adjustment based on volatility"
+      "Position sizing based on broker contract economics",
+      "Platform ceilings for per-trade, daily and weekly risk",
+      "Minimum-lot, margin and stop-distance validation",
+      "Demo-account-only gate for the forward-testing release"
     ]
   },
   {
     icon: Code,
-    title: "Technical Infrastructure",
+    title: "Security & Operations",
     items: [
-      "Python-based bot with asyncio for high performance",
-      "AES-256-GCM encryption for all credentials",
-      "Real-time WebSocket connections to MT5",
-      "PostgreSQL database with automated backups"
+      "Encrypted MT5 credential storage",
+      "Server-side plan and strategy entitlement checks",
+      "Start/stop controls and bot audit events",
+      "No withdrawal permission is requested by the trading workflow"
     ]
   }
 ];
@@ -67,32 +67,23 @@ const specs = [
 export const TechnicalSpecs = () => {
   return (
     <section id="technical-specs" className="py-16 sm:py-24 md:py-32 bg-muted/30 relative overflow-hidden">
-      <div className="absolute inset-0 bg-gradient-mesh opacity-20"></div>
-      
+      <div className="absolute inset-0 bg-gradient-mesh opacity-20" />
       <div className="container mx-auto px-4 sm:px-6 relative z-10">
         <div className="text-center mb-12 sm:mb-16">
           <div className="inline-block px-4 py-2 rounded-full bg-gradient-surface backdrop-blur-xl border border-primary/20 mb-6">
-            <span className="text-sm font-medium text-primary">TECHNICAL SPECIFICATIONS</span>
+            <span className="text-sm font-medium text-primary">PLATFORM ARCHITECTURE</span>
           </div>
           <h2 className="font-display text-3xl sm:text-4xl md:text-5xl font-bold mb-6">
-            <span className="bg-gradient-to-r from-foreground to-foreground/60 bg-clip-text text-transparent">
-              Engineered for
-            </span>{" "}
-            <span className="bg-gradient-to-r from-primary via-accent to-primary bg-clip-text text-transparent">
-              Peak Performance
-            </span>
+            Built Around MT5 Execution and Risk Controls
           </h2>
           <p className="text-lg text-muted-foreground max-w-3xl mx-auto">
-            Enterprise-grade technology stack with proven algorithms and transparent performance metrics
+            A multi-engine trading platform with server-side entitlements, broker-aware execution checks and a demo-first release process.
           </p>
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-          {specs.map((spec, index) => (
-            <Card 
-              key={index} 
-              className="p-6 bg-card/50 backdrop-blur-sm border-border/50 hover:border-primary/50 transition-all duration-300 hover:shadow-lg hover:shadow-primary/10"
-            >
+          {specs.map((spec) => (
+            <Card key={spec.title} className="p-6 bg-card/50 backdrop-blur-sm border-border/50 hover:border-primary/50 transition-all duration-300 hover:shadow-lg hover:shadow-primary/10">
               <div className="flex items-center gap-3 mb-4">
                 <div className="p-2 rounded-lg bg-primary/10">
                   <spec.icon className="w-5 h-5 text-primary" />
@@ -100,8 +91,8 @@ export const TechnicalSpecs = () => {
                 <h3 className="font-semibold text-lg">{spec.title}</h3>
               </div>
               <ul className="space-y-2">
-                {spec.items.map((item, i) => (
-                  <li key={i} className="text-sm text-muted-foreground flex items-start gap-2">
+                {spec.items.map((item) => (
+                  <li key={item} className="text-sm text-muted-foreground flex items-start gap-2">
                     <span className="text-primary mt-1.5">•</span>
                     <span>{item}</span>
                   </li>
@@ -111,13 +102,9 @@ export const TechnicalSpecs = () => {
           ))}
         </div>
 
-        {/* Verification Note */}
         <div className="mt-12 p-6 bg-card/30 backdrop-blur-sm border border-border/50 rounded-lg max-w-4xl mx-auto">
           <p className="text-sm text-muted-foreground text-center">
-            <span className="font-semibold text-foreground">Performance Verification:</span> All backtesting data is based on historical market data from 2020-2024. 
-            Live performance may vary based on market conditions, broker execution, and individual configuration. 
-            View our detailed <a href="/docs#backtesting" className="text-primary hover:underline">backtesting methodology</a> and 
-            <a href="/status" className="text-primary hover:underline ml-1">live system metrics</a>.
+            <span className="font-semibold text-foreground">Performance disclosure:</span> TradeBotX does not claim a verified live profitability record. Demo forward-testing data will be published only with its instrument, broker, period, sample size and execution-cost context. Trading can result in losses.
           </p>
         </div>
       </div>

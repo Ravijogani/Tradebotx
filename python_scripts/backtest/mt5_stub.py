@@ -118,6 +118,11 @@ def copy_rates_range(symbol, timeframe, date_from, date_to):
     return None
 
 
+def order_check(request):
+    _log.info("mt5_stub.order_check() called -- returning a harmless successful preflight")
+    return SimpleNamespace(retcode=0, comment="stub preflight only")
+
+
 def order_send(request):
     _log.error("mt5_stub.order_send() called -- backtest harness must not place real orders")
     return SimpleNamespace(retcode=-1, order=0, comment="blocked by backtest mt5_stub")
@@ -132,10 +137,22 @@ def order_calc_profit(order_type, symbol, volume, price_open, price_close):
     those fields are not. The stub mirrors the sign convention (a BUY that
     falls loses) so a test can tell a correctly-sized lot from a wrong one.
 
-    Contract size 100 matches the metals/CFDs where the real mis-sizing
-    happened; FX majors differ, but nothing here depends on the exact figure.
+    Contract sizes are symbol-aware for the instruments explicitly covered
+    by the sizing tests. USD-quoted FX majors use 100,000 base units per lot;
+    XAUUSD uses 100 troy ounces per lot. Unknown contracts deliberately raise
+    rather than silently inventing economics for an unmodelled instrument.
     """
-    contract = 100.0
+    symbol_key = str(symbol).upper()
+    if any(pair in symbol_key for pair in (
+        "EURUSD", "GBPUSD", "AUDUSD", "NZDUSD", "USDCAD", "USDCHF",
+    )):
+        contract = 100_000.0
+    elif "XAUUSD" in symbol_key:
+        contract = 100.0
+    else:
+        raise NotImplementedError(
+            f"mt5_stub.order_calc_profit has no contract model for {symbol!r}"
+        )
     delta = float(price_close) - float(price_open)
     if order_type == ORDER_TYPE_SELL:
         delta = -delta

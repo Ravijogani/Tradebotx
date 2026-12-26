@@ -181,15 +181,15 @@ print(f"lot={proj['lot_size']}, lot_raw={proj['lot_raw']:.4f}, "
 assert abs(proj['actual_risk_percent'] - 1.0) < 0.05
 print("PASSED\n")
 
-# Also confirm the min-lot-floor overshoot behavior (same real-risk
-# correctness the intraday.py fix established) shows up here too, on a
-# tiny account with a wide stop.
+# Also confirm a tiny account with a wide stop cannot afford the
+# broker minimum. The helper must return zero volume, not round risk up.
 proj2 = swing.project_lot_and_risk("XAUUSDm", entry_price=2400.0, stop_loss=2350.0,
                                      risk_percent=0.1, account_equity=200.0)
 print(f"min-lot-floor case: lot_raw={proj2['lot_raw']:.6f}, lot_size={proj2['lot_size']}, "
       f"intended%={proj2['intended_risk_percent']:.3f}, actual%={proj2['actual_risk_percent']:.2f}")
 assert proj2['lot_raw'] < proj2['spec']['min_lot']
-assert proj2['actual_risk_percent'] > proj2['intended_risk_percent'] * 2
-print("PASSED: real floored risk correctly diverges from intended risk\n")
+assert proj2['lot_size'] == 0.0
+assert proj2['actual_risk_percent'] == 0.0
+print("PASSED: unaffordable minimum lot is rejected without rounding risk upward\n")
 
 print("=== ALL SWING PURE-FUNCTION TESTS PASSED ===")

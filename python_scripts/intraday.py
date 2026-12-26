@@ -23,12 +23,14 @@ import numpy as np
 import time
 import os
 import json
+import math
 import requests
 import google.generativeai as genai
 
 import market_intelligence as mi
 import bot_control
 import risk_limits
+from execution_reconciliation import (ExecutionStatus, classify_market_order_result, reconcile_market_order_position, read_execution_latch, write_execution_latch, serialized_account_execution, read_strategy_exposure_snapshot, reconcile_close_order_result, reconcile_position_protection)
 import structure_tools as st
 import decision_journal as dj
 from datetime import datetime, timezone, timedelta
@@ -354,18 +356,20 @@ class SupabaseManager:
         except Exception as e:
             logger.debug(f"[DB] metadata update failed for #{ticket}: {e}")
 
-    def update_trade_close(self, ticket: int, close_price: float, profit: float, status: str) -> None:
-        """Corrected Column Mapping for closing trades"""
+    def update_trade_close(self, ticket: int, close_price: float, profit: float, status: str) -> bool:
+        """Persist a broker-confirmed close; report failure so callers can retry safely."""
         try:
             update_data = {
-                'exit_price': float(close_price), # Corrected from 'close_price'
-                'profit_loss': float(profit),     # Corrected from 'profit'
+                'exit_price': float(close_price),
+                'profit_loss': float(profit),
                 'closed_at': datetime.now(timezone.utc).isoformat(),
-                'status': 'closed'         # Lowercase as required
+                'status': 'closed',
             }
             self.client.table('trades').update(update_data).eq('ticket', int(ticket)).eq('user_id', self.user_id).execute()
+            return True
         except Exception as e:
             logger.error(f"[DB ERROR] Close update failed: {e}")
+            return False
     
     def send_heartbeat(self) -> None:
         """Corrected Heartbeat with valid update logic"""
@@ -3078,14 +3082,11 @@ def _project_lot_and_risk(symbol: str, entry_price: float, stop_loss: float,
     (risk_percent/100 * equity) / equity * 100 is just risk_percent again,
     regardless of this trade's SL distance or resulting lot size -- so
     Check 1 below could never actually fail on a specific trade's real
-    risk. In particular it never caught the case place_intraday_trade
-    already knew about and logged: when the broker's minimum tradable lot
-    prices out to more risk than the intended risk_percent (small
-    accounts, wide stops, or high-tick-value symbols like BTC/XAU), the
-    position must be floored up to min_lot, and the REAL dollar risk that
-    results can exceed every configured cap. This function computes that
-    real, post-floor number so the caller can actually reject it instead
-    of just logging it and proceeding.
+    risk. A requested size below the broker minimum must NOT be rounded
+    up: risk_limits.floor_volume_to_step() returns zero in that case, and
+    validate_trade_risk() rejects the setup. This function keeps that
+    zero-volume outcome explicit so a small account or wide structural stop
+    cannot silently force an oversized minimum-lot position.
     """
     spec = get_symbol_specs(symbol)
     pip_risk = abs(entry_price - stop_loss) / spec['pip_size']
@@ -3177,50 +3178,74 @@ def validate_trade_risk(signal: Dict, account_equity: float) -> Tuple[bool, str]
             _risk_mult_vol = volatility_scaled_risk_multiplier(symbol)
         risk_percent = state.current_risk_percent * signal.get('risk_multiplier', 1.0) * _risk_mult_vol
 
-        # RISK-FIX: actual_risk_percent/risk_amount now come from the same
-        # real lot-size projection place_intraday_trade will use to size
-        # the order -- see _project_lot_and_risk's docstring for why the
-        # old computation here could never actually reject an oversized
-        # trade.
+        # Project the broker-realistic volume first, then apply portfolio and
+        # confidence tapering to the TARGET risk and project again. Previously
+        # the code reduced actual_risk_percent after sizing but kept the
+        # original lot size and risk_amount. Execution then recomputed the
+        # untapered risk, so the displayed/validated risk did not match the
+        # risk actually sent to MT5.
         projection = _project_lot_and_risk(symbol, entry_price, stop_loss, risk_percent, account_equity)
+        if projection['lot_size'] <= 0:
+            return False, (f"Calculated volume for {symbol} is below broker minimum; "
+                           "trade rejected rather than rounding risk upward")
+
+        initial_actual_risk_percent = projection['actual_risk_percent']
+        allowed, taper = portfolio_manager.check_exposure_limits(
+            symbol, initial_actual_risk_percent, state.narrative_stacks)
+        if not allowed:
+            return False, f"Portfolio currency exposure cap exceeded for {symbol}"
+
+        confidence_multiplier = ConfidenceController.get_risk_multiplier(
+            signal.get('confidence', 0.5))
+        effective_risk_target = risk_percent * min(1.0, max(0.0, float(taper))) * confidence_multiplier
+        if not math.isfinite(effective_risk_target) or effective_risk_target <= 0:
+            return False, "Effective risk budget is zero or invalid after portfolio/confidence controls"
+
+        # Re-project using the reduced target. This is the lot size that the
+        # execution function must use; a risk multiplier must change volume,
+        # not merely change a number in the validation log.
+        projection = _project_lot_and_risk(
+            symbol, entry_price, stop_loss, effective_risk_target, account_equity)
         pip_risk = projection['pip_risk']
         risk_amount = projection['actual_risk_amount']
         actual_risk_percent = projection['actual_risk_percent']
         if projection['lot_size'] <= 0:
-            return False, (f"Calculated volume for {symbol} is below broker minimum; "
+            return False, (f"Reduced risk budget for {symbol} is below broker minimum; "
                            "trade rejected rather than rounding risk upward")
+        if actual_risk_percent > config.MAX_RISK_PER_TRADE_PERCENT:
+            return False, (f"Trade risk {actual_risk_percent:.2f}% exceeds per-trade "
+                           f"limit {config.MAX_RISK_PER_TRADE_PERCENT}% after final sizing")
+
+        account_ok, account_reason = risk_limits.check_account_exposure(
+            mt5, symbol, signal.get('direction'),
+            actual_risk_percent, config.MAX_CONCURRENT_TRADES,
+            risk_limits.PLATFORM_MAX_DAILY_LOSS_PERCENT,
+            account_equity=account_equity,
+        )
+        if not account_ok:
+            return False, f"Account-wide exposure gate: {account_reason}"
+
+        # Persist the exact target used by the validator so execution cannot
+        # silently rebuild a larger, untapered lot a few lines later.
+        signal['_validated_risk_percent'] = effective_risk_target
         if projection['lot_raw'] < projection['spec']['min_lot']:
             logger.info(
                 f"[RISK] {symbol}: ideal lot {projection['lot_raw']:.5f} < broker min "
                 f"{projection['spec']['min_lot']} -- real risk at min_lot is "
-                f"{actual_risk_percent:.2f}% vs intended {risk_percent:.2f}%"
+                f"{actual_risk_percent:.2f}% vs effective target {effective_risk_target:.2f}%"
             )
 
-        # Check 1: Single trade risk cap
-        if actual_risk_percent > config.MAX_RISK_PER_TRADE_PERCENT:
-            return False, f"Trade risk {actual_risk_percent:.2f}% exceeds per-trade limit {config.MAX_RISK_PER_TRADE_PERCENT}%"
-            
-        # PRO CHECK: Portfolio Correlation Limit (GAP 4)
-        allowed, taper = portfolio_manager.check_exposure_limits(symbol, actual_risk_percent, state.narrative_stacks)
-        if not allowed:
-            return False, f"Portfolio currency exposure cap exceeded for {symbol}"
-        if taper < 1.0:
-            actual_risk_percent *= taper
-            
-        # PRO CHECK: Narrative Confidence Global Control (GAP 3)
-        conf = signal.get('confidence', 0.5)
-        # Risk override
-        actual_risk_percent *= ConfidenceController.get_risk_multiplier(conf)
-            
-        # PRO CHECK: Narrative Stack Budget
+        # PRO CHECK: Narrative Stack Budget uses the actual broker-normalized
+        # risk, not the pre-taper target.
         if symbol in state.narrative_stacks and state.narrative_stacks[symbol]['status'] == 'ACTIVE':
             stack = state.narrative_stacks[symbol]
             if (stack['consumed_risk'] + actual_risk_percent) > stack['max_risk_pct']:
-                return False, f"Narrative risk budget exceeded. Consumed {stack['consumed_risk']:.2f}% / Max {stack['max_risk_pct']:.2f}%"
-        
+                return False, (f"Narrative risk budget exceeded. Consumed "
+                               f"{stack['consumed_risk']:.2f}% / Max {stack['max_risk_pct']:.2f}%")
+
         # Check 2: Would this trade exceed daily loss limit if it hits SL?
         if state.daily_start_equity > 0:
-            current_daily_loss_pct = abs(state.daily_pnl / state.daily_start_equity) * 100
+            current_daily_loss_pct = max(0.0, -state.daily_pnl) / state.daily_start_equity * 100
             potential_total_loss_pct = current_daily_loss_pct + actual_risk_percent
             
             if potential_total_loss_pct > config.MAX_DAILY_LOSS_PERCENT:
@@ -3248,13 +3273,11 @@ def validate_trade_risk(signal: Dict, account_equity: float) -> Tuple[bool, str]
              else:
                 return False, f"Pip risk {pip_risk:.1f} exceeds maximum {max_pip_risk} pips"
         
-        # All checks passed
-        # Ensure we record this in the stack manager
-        tick = mt5.symbol_info_tick(symbol)
-        if tick and 'narrative' in signal:
-             state.register_stack_trade(symbol, signal['narrative'], actual_risk_percent, tick.ask if signal['direction'] == 'BUY' else tick.bid, signal.get('regime', 'UNKNOWN'))
-            
-        logger.info(f"[RISK CHECK] Trade validated: Risk={actual_risk_percent:.2f}%, Pips={pip_risk:.1f}, Amount=${risk_amount:.2f}")
+        # Validation must be side-effect free: a rejected/failed order must
+        # not consume narrative-stack capacity. The stack is registered only
+        # after MT5 confirms an executed position in place_intraday_trade().
+        logger.info(f"[RISK CHECK] Trade validated: Risk={actual_risk_percent:.2f}%, "
+                    f"Pips={pip_risk:.1f}, Amount=${risk_amount:.2f}")
         return True, "Risk within acceptable limits"
         
     except Exception as e:
@@ -3376,9 +3399,15 @@ def resolve_intraday_tp(signal: Dict, symbol: str, direction: str,
     return float(tp1), float(atr)
 
 
+@serialized_account_execution
 def place_intraday_trade(signal: Dict, account_equity: float):
     """Execute intraday trade with pre-trade risk validation"""
     try:
+        _execution_latch = read_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER)
+        if _execution_latch or getattr(state, 'execution_uncertain', False):
+            logger.critical(f"[INTRADAY EXECUTION HALT] unresolved account execution: {_execution_latch}")
+            return "EXECUTION_UNCERTAIN"
+
         # CRITICAL: Validate risk before placing trade
         is_valid, reason = validate_trade_risk(signal, account_equity)
         if not is_valid:
@@ -3434,7 +3463,9 @@ def place_intraday_trade(signal: Dict, account_equity: float):
         _risk_mult_vol = signal.get('risk_mult_vol')
         if _risk_mult_vol is None:
             _risk_mult_vol = volatility_scaled_risk_multiplier(symbol)
-        risk_percent = state.current_risk_percent * signal.get('risk_multiplier', 1.0) * _risk_mult_vol
+        risk_percent = signal.get('_validated_risk_percent')
+        if risk_percent is None:
+            risk_percent = state.current_risk_percent * signal.get('risk_multiplier', 1.0) * _risk_mult_vol
         # RISK-FIX: same projection validate_trade_risk() already used a
         # few lines up (line ~2944) to decide whether this trade was even
         # allowed through -- computed via the same shared helper so sizing
@@ -3446,17 +3477,32 @@ def place_intraday_trade(signal: Dict, account_equity: float):
         pip_risk = projection['pip_risk']
         lot_size = projection['lot_size']
         risk_amount = projection['actual_risk_amount']
-        if projection['lot_raw'] < spec['min_lot']:
-            # validate_trade_risk() already confirmed this min-lot-floored
-            # risk is within every configured cap before we got here --
-            # this is informational, not a decision point.
-            logger.info(
-                f"[LOT] {symbol}: lot_raw={projection['lot_raw']:.5f} < min_lot={spec['min_lot']} "
-                f"-- using min_lot. Real risk: ${risk_amount:.2f} "
-                f"({projection['actual_risk_percent']:.1f}%) vs intended {risk_percent:.1f}%."
-            )
-        else:
-            logger.info(f"[LOT] {symbol}: risk=${risk_amount:.2f} pip_risk={pip_risk:.4f} lot={lot_size}")
+        actual_risk_percent = projection['actual_risk_percent']
+        if lot_size <= 0 or actual_risk_percent > config.MAX_RISK_PER_TRADE_PERCENT:
+            logger.warning(f"[RISK VETO] {symbol}: execution-time sizing exceeds risk cap "
+                           f"({actual_risk_percent:.3f}%).")
+            return False
+
+        # Recheck the complete account book against the final execution-time
+        # tick and broker-normalised volume. validate_trade_risk() is an early
+        # veto; this second check is the authoritative pre-send reservation
+        # performed while the per-account execution lock is held.
+        _account_ok, _account_reason = risk_limits.check_account_exposure(
+            mt5, symbol, direction, actual_risk_percent,
+            config.MAX_CONCURRENT_TRADES,
+            risk_limits.PLATFORM_MAX_DAILY_LOSS_PERCENT,
+            account_equity=account_equity,
+        )
+        if not _account_ok:
+            logger.warning(f"[INTRADAY ACCOUNT RISK VETO] {symbol}: {_account_reason}")
+            return False
+
+        risk_percent = actual_risk_percent
+        # validate_trade_risk() rejects zero-volume projections before this
+        # point; never round an unaffordable request up to broker min_lot.
+        logger.info(f"[LOT] {symbol}: risk=${risk_amount:.2f} "
+                    f"({projection['actual_risk_percent']:.3f}%) "
+                    f"pip_risk={pip_risk:.4f} lot={lot_size}")
         
         order_type = mt5.ORDER_TYPE_BUY if direction == "BUY" else mt5.ORDER_TYPE_SELL
         symbol_info = mt5.symbol_info(symbol)
@@ -3505,11 +3551,104 @@ def place_intraday_trade(signal: Dict, account_equity: float):
                 )
                 return False
 
+        # MT5 preflight catches invalid volume, stops, filling mode and
+        # insufficient margin before submission. A successful check is not a
+        # fill guarantee; order_send remains authoritative.
+        check = mt5.order_check(request)
+        if check is None or getattr(check, "retcode", None) != 0:
+            logger.warning(
+                f"[ORDER CHECK VETO] {symbol}: "
+                f"{getattr(check, 'retcode', 'NO_RESULT')} "
+                f"{getattr(check, 'comment', '')}"
+            )
+            return False
+
+        _account = mt5.account_info()
+        _hedging_mode = getattr(mt5, 'ACCOUNT_MARGIN_MODE_RETAIL_HEDGING', 2)
+        if _account is None or getattr(_account, 'margin_mode', None) != _hedging_mode:
+            logger.error("[INTRADAY EXECUTION HALT] execution requires a hedging account")
+            return False
+
         result = mt5.order_send(request)
-        
-        if result.retcode == mt5.TRADE_RETCODE_DONE:
-            ticket = result.order
-            
+        _execution = classify_market_order_result(result, mt5)
+        if _execution.status == ExecutionStatus.REJECTED:
+            logger.error(f"[INTRADAY ORDER REJECTED] {symbol}: {getattr(result, 'retcode', None)} {getattr(result, 'comment', '')}")
+            return False
+        if _execution.status in (ExecutionStatus.UNKNOWN, ExecutionStatus.UNRECONCILED):
+            state.execution_uncertain = True
+            _saved = write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, symbol, _execution.reason, _execution.order_ticket, _execution.deal_ticket, _execution.filled_volume)
+            logger.critical(f"[INTRADAY EXECUTION HALT] {symbol}: {_execution.reason}; durable_latch={_saved}")
+            if not _saved:
+                raise SystemExit("Intraday execution latch persistence failed")
+            send_telegram_message(f"<b>EXECUTION SAFETY HALT</b>\\n{symbol}: broker result uncertain; manual reconciliation required.")
+            return "EXECUTION_UNCERTAIN"
+
+        _execution = reconcile_market_order_position(mt5, _execution, symbol, MAGIC_NUMBER)
+        if _execution.status == ExecutionStatus.UNRECONCILED:
+            state.execution_uncertain = True
+            _saved = write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, symbol, _execution.reason, _execution.order_ticket, _execution.deal_ticket, _execution.filled_volume)
+            logger.critical(f"[INTRADAY POSITION HALT] {symbol}: {_execution.reason}; durable_latch={_saved}")
+            if not _saved:
+                raise SystemExit("Intraday position latch persistence failed")
+            send_telegram_message(f"<b>EXECUTION SAFETY HALT</b>\\n{symbol}: fill reported but position could not be reconciled.")
+            return "EXECUTION_UNCERTAIN"
+
+        ticket = _execution.position_ticket
+        requested_volume = float(lot_size)
+        lot_size = float(_execution.filled_volume)
+        if not ticket or requested_volume <= 0 or lot_size > requested_volume + 1e-9:
+            state.execution_uncertain = True
+            _saved = write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, symbol, "intraday fill ticket/volume mismatch", _execution.order_ticket, _execution.deal_ticket, lot_size)
+            if not _saved:
+                raise SystemExit("Intraday volume latch persistence failed")
+            return "EXECUTION_UNCERTAIN"
+
+        if _execution.status == ExecutionStatus.PARTIALLY_FILLED:
+            try:
+                residual_orders = mt5.orders_get(ticket=_execution.order_ticket)
+            except Exception:
+                residual_orders = None
+            if residual_orders is None:
+                state.execution_uncertain = True
+                _saved = write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, symbol, "could not inspect intraday partial-fill residual", _execution.order_ticket, _execution.deal_ticket, lot_size)
+                if not _saved:
+                    raise SystemExit("Intraday residual latch persistence failed")
+                return "EXECUTION_UNCERTAIN"
+            if residual_orders:
+                remove_result = mt5.order_send({"action": mt5.TRADE_ACTION_REMOVE, "order": _execution.order_ticket})
+                try:
+                    remaining_orders = mt5.orders_get(ticket=_execution.order_ticket)
+                except Exception:
+                    remaining_orders = None
+                if (not remove_result or getattr(remove_result, 'retcode', None) != mt5.TRADE_RETCODE_DONE
+                        or remaining_orders is None or remaining_orders):
+                    state.execution_uncertain = True
+                    _saved = write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, symbol, "intraday partial residual could not be cancelled", _execution.order_ticket, _execution.deal_ticket, lot_size)
+                    if not _saved:
+                        raise SystemExit("Intraday residual latch persistence failed")
+                    return "EXECUTION_UNCERTAIN"
+
+        entry_price = float(_execution.fill_price)
+        try:
+            filled_loss = mt5.order_calc_profit(order_type, symbol, lot_size, entry_price, stop_loss)
+        except Exception:
+            filled_loss = None
+        if filled_loss is None or not math.isfinite(float(filled_loss)):
+            state.execution_uncertain = True
+            _saved = write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, symbol, "intraday filled risk unavailable", _execution.order_ticket, _execution.deal_ticket, lot_size)
+            if not _saved:
+                raise SystemExit("Intraday filled-risk latch persistence failed")
+            return "EXECUTION_UNCERTAIN"
+        actual_risk_percent = abs(float(filled_loss)) / account_equity * 100.0
+        if actual_risk_percent > config.MAX_RISK_PER_TRADE_PERCENT:
+            state.execution_uncertain = True
+            _saved = write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, symbol, "intraday actual filled risk exceeds hard cap", _execution.order_ticket, _execution.deal_ticket, lot_size)
+            if not _saved:
+                raise SystemExit("Intraday risk-cap latch persistence failed")
+            return "EXECUTION_UNCERTAIN"
+        risk_percent = actual_risk_percent
+
+        if _execution.status in (ExecutionStatus.FILLED, ExecutionStatus.PARTIALLY_FILLED):
             state.open_positions[ticket] = {
                 'symbol': symbol,
                 'direction': direction,
@@ -3531,7 +3670,11 @@ def place_intraday_trade(signal: Dict, account_equity: float):
                 'journal': signal.get('journal'),
             }
             
-            portfolio_manager.add_exposure(symbol, risk_percent)
+            portfolio_manager.add_exposure(symbol, actual_risk_percent)
+            if 'narrative' in signal:
+                state.register_stack_trade(
+                    symbol, signal['narrative'], actual_risk_percent, entry_price,
+                    signal.get('regime', 'UNKNOWN'))
             state.position_open_times[ticket] = datetime.now(timezone.utc)
             state.daily_trades += 1
             
@@ -3551,12 +3694,7 @@ def place_intraday_trade(signal: Dict, account_equity: float):
             
             send_telegram_message(f" Trade opened: {symbol} {direction} | Lot: {lot_size}")
             return True
-            
-        else:
-            mt5_err = mt5.last_error()
-            logger.error(f"Trade failed: retcode={result.retcode if result else 'None'}, comment={result.comment if result else 'None'}, mt5_err={mt5_err}, request={request}")
-            return False
-            
+
     except Exception as e:
         logger.error(f"Error placing trade: {e}", exc_info=True)
         return False
@@ -3634,31 +3772,55 @@ def manage_intraday_positions():
        - Action: Trail SL at distance of 1.0 * R
     """
     positions = mt5.positions_get()
+    if positions is None:
+        logger.warning("[MANAGE] MT5 positions unavailable; preserving state and retrying")
+        return
     if not positions:
         return
-    
+
     for pos in positions:
         ticket = pos.ticket
         symbol = pos.symbol
         
-        # Skip if not our magic number
-        if hasattr(pos, 'magic') and pos.magic != MAGIC_NUMBER:
+        # MT5 positions belong to the whole account. Missing magic identity
+        # is not permission to manage a position owned by another worker.
+        if getattr(pos, 'magic', None) != MAGIC_NUMBER:
             continue
         
         # Get position info from state
         if ticket not in state.open_positions:
-            # Try to recover rudimentary state if missing (e.g. from restart)
+            # Reconstruct only from broker facts; never invent a synthetic stop distance.
+            opened_at = datetime.fromtimestamp(pos.time, tz=timezone.utc)
             state.open_positions[ticket] = {
                 'symbol': symbol,
                 'direction': "BUY" if pos.type == mt5.POSITION_TYPE_BUY else "SELL",
                 'entry_price': pos.price_open,
-                'initial_sl': pos.sl if pos.sl > 0 else (pos.price_open - 0.0050 if pos.type == mt5.POSITION_TYPE_BUY else pos.price_open + 0.0050), # Fallback estimate
-                'stop_loss': pos.sl,
-                'opened_at': datetime.now(timezone.utc),
+                'initial_sl': float(pos.sl or 0.0),
+                'stop_loss': float(pos.sl or 0.0),
+                'opened_at': opened_at,
                 'breakeven_done': False
             }
-        
+            state.position_open_times[ticket] = opened_at
+
         pos_info = state.open_positions[ticket]
+        # An activated position without a broker-side SL must not be treated as
+        # protected by an estimated local stop. Latch the account and leave the
+        # position visible for operator action.
+        if not pos.sl or float(pos.sl) <= 0:
+            state.execution_uncertain = True
+            _missing = getattr(state, '_missing_sl_tickets', set())
+            if ticket not in _missing:
+                _missing.add(ticket)
+                state._missing_sl_tickets = _missing
+                if not write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER,
+                                             symbol, f"intraday position {ticket} has no broker-side stop loss"):
+                    raise SystemExit("Intraday missing-stop latch persistence failed")
+                logger.critical(f"[RECOVERY HALT] Position {ticket} has no broker-side stop loss")
+            continue
+        if not pos_info.get('initial_sl'):
+            pos_info['initial_sl'] = float(pos.sl)
+        pos_info['stop_loss'] = float(pos.sl)
+
         entry_price = pos_info['entry_price']
         current_sl = pos_info['stop_loss']
         initial_sl = pos_info.get('initial_sl', current_sl) # Fallback to current if initial missing
@@ -3849,40 +4011,22 @@ def manage_intraday_positions():
                     # Price is within 10% of TP1 -- close half
                     close_half_volume = round(pos.volume / 2.0, 2)
                     if close_half_volume >= 0.01:
-                        req_partial = {
-                            "action":      mt5.TRADE_ACTION_DEAL,
-                            "symbol":      symbol,
-                            "volume":      close_half_volume,
-                            "type":        mt5.ORDER_TYPE_SELL if pos.type == 0 else mt5.ORDER_TYPE_BUY,
-                            "price":       current_price,
-                            "position":    ticket,
-                            "deviation":   20,
-                            "magic":       MAGIC_NUMBER,
-                            "comment":     "PartialTP",
-                            "type_filling": mt5.ORDER_FILLING_IOC,
-                        }
-                        sym_info_p = mt5.symbol_info(symbol)
-                        if sym_info_p:
-                            mode_p = sym_info_p.filling_mode
-                            req_partial["type_filling"] = (
-                                mt5.ORDER_FILLING_FOK if mode_p & 1 else
-                                mt5.ORDER_FILLING_IOC if mode_p & 2 else
-                                mt5.ORDER_FILLING_RETURN
-                            )
-                        res_p = mt5.order_send(req_partial)
-                        if res_p and res_p.retcode == mt5.TRADE_RETCODE_DONE:
+                        if close_intraday_partial_position(pos, close_half_volume):
                             pos_info['partial_closed'] = True
-                            logger.info(f"[PARTIAL TP] {symbol}: closed {close_half_volume} lots at {current_price:.5f} (R={r_multiple:.1f})")
-                            # Move SL to breakeven after partial close
+                            logger.info(
+                                f"[PARTIAL TP] {symbol}: broker confirmed {close_half_volume:.4f} "
+                                f"lots closed at {current_price:.5f} (R={r_multiple:.1f})"
+                            )
+                            # Move SL to breakeven only after the requested partial close is confirmed.
                             if not pos_info.get('breakeven_done'):
                                 if modify_position_sl(pos, entry_price):
                                     pos_info['stop_loss'] = entry_price
                                     pos_info['breakeven_done'] = True
                                     _record_management(pos_info, 'moved_to_breakeven',
-                                                       'stop moved to breakeven after a partial close',
+                                                       'stop moved to breakeven after a confirmed partial close',
                                                        trigger_r=round(r_multiple, 2))
                         else:
-                            logger.warning(f"[PARTIAL TP] {symbol}: partial close failed retcode={res_p.retcode if res_p else 'None'}")
+                            logger.warning(f"[PARTIAL TP] {symbol}: close not confirmed; no state transition recorded")
 
         # 4. === EXIT INTELLIGENCE & RUNNER LOGIC ===
         if ticket in state.position_open_times:
@@ -3988,6 +4132,12 @@ def initialize_mt5() -> bool:
             return False
         
         account_info = mt5.account_info()
+        demo_ok, demo_reason = risk_limits.validate_demo_account(account_info)
+        if not demo_ok:
+            logger.critical(f"[DEMO SAFETY] {demo_reason}; refusing to start trading.")
+            mt5.shutdown()
+            return False
+        logger.info(f"[DEMO SAFETY] {demo_reason}")
         if account_info:
             logger.info(f"[OK] MT5 Connected | Account: {account_info.login} | Balance: ${account_info.balance:.2f}")
             
@@ -4004,276 +4154,477 @@ def initialize_mt5() -> bool:
         return False
 
 
+@serialized_account_execution
 def modify_position_sl(position, new_sl: float) -> bool:
-    """Modify position stop loss"""
+    """Modify SL only after exact broker-side protection verification."""
+    ticket, symbol = int(position.ticket), str(position.symbol)
     try:
-        # Get symbol info for digits
-        symbol_info = mt5.symbol_info(position.symbol)
-        if not symbol_info:
-             logger.error(f"Cannot get symbol info for {position.symbol}")
-             return False
-             
-        digits = symbol_info.digits
-        rounded_sl = round(new_sl, digits)
-        
-        request = {
-            "action": mt5.TRADE_ACTION_SLTP,
-            "symbol": position.symbol,
-            "position": position.ticket,
-            "sl": rounded_sl,
-            "tp": position.tp,
-        }
-        
-        result = mt5.order_send(request)
-        
-        if result and result.retcode == mt5.TRADE_RETCODE_DONE:
-            return True
-        else:
-            logger.error(f"[ERROR] Failed to modify SL: {result.comment if result else 'No result'} ({result.retcode if result else '?'})")
+        positions = mt5.positions_get(ticket=ticket)
+        if positions is None or len(positions) != 1:
+            reason = "live position unavailable or ambiguous before SL modification"
+            state.execution_uncertain = True
+            if not write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, symbol, reason):
+                raise SystemExit("Intraday SL preflight latch persistence failed")
+            logger.critical(f"[PROTECTION HALT] {symbol} #{ticket}: {reason}; new entries halted")
             return False
-            
+        live = positions[0]
+        if getattr(live, "magic", None) != MAGIC_NUMBER or live.symbol != symbol:
+            logger.error(f"[PROTECTION] Refusing SL modification for mismatched position {ticket}")
+            return False
+        symbol_info = mt5.symbol_info(symbol)
+        if not symbol_info:
+            logger.error(f"Cannot get symbol info for {symbol}")
+            return False
+        rounded_sl = round(float(new_sl), symbol_info.digits)
+        previous_sl, previous_tp = float(live.sl or 0.0), float(live.tp or 0.0)
+        request = {
+            "action": mt5.TRADE_ACTION_SLTP, "symbol": symbol,
+            "position": ticket, "sl": rounded_sl, "tp": previous_tp,
+        }
+        result = mt5.order_send(request)
+        outcome = reconcile_position_protection(
+            mt5, result, ticket, symbol, MAGIC_NUMBER,
+            rounded_sl, previous_tp, previous_sl, previous_tp,
+        )
+        if outcome.status == ExecutionStatus.FILLED:
+            return True
+        if outcome.status in (ExecutionStatus.REJECTED, ExecutionStatus.NOT_APPLIED):
+            logger.warning(f"[PROTECTION] SL update not applied for {symbol} #{ticket}: {outcome.reason}")
+            return False
+        state.execution_uncertain = True
+        if not write_execution_latch(
+            DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, symbol,
+            f"intraday SL protection unresolved: {outcome.reason}",
+        ):
+            raise SystemExit("Intraday SL uncertainty latch persistence failed")
+        logger.critical(f"[PROTECTION HALT] {symbol} #{ticket}: {outcome.reason}; new entries halted")
+        return False
+    except SystemExit:
+        raise
     except Exception as e:
         logger.error(f"[ERROR] Exception modifying SL: {e}")
         return False
 
-def close_position(position):
-    """Close a position"""
-    try:
-        symbol = position.symbol
-        ticket = position.ticket
-        lot = position.volume
-        
-        if position.type == mt5.POSITION_TYPE_BUY:
-            order_type = mt5.ORDER_TYPE_SELL
-            price = mt5.symbol_info_tick(symbol).bid
-        else:
-            order_type = mt5.ORDER_TYPE_BUY
-            price = mt5.symbol_info_tick(symbol).ask
-        
-        request = {
-            "action": mt5.TRADE_ACTION_DEAL,
-            "symbol": symbol,
-            "volume": lot,
-            "type": order_type,
-            "position": ticket,
-            "price": price,
-            "deviation": 20,
-            "magic": MAGIC_NUMBER,
-            "comment": "Intraday_Close",
-            "type_time": mt5.ORDER_TIME_GTC,
-            "type_filling": mt5.ORDER_FILLING_IOC,
-        }
-        
-        # NOTE: No spread gate on CLOSE -- must always close regardless of spread
-        result = mt5.order_send(request)
-        
-        if result.retcode == mt5.TRADE_RETCODE_DONE:
-            logger.info(f"[OK] Position closed: {symbol} | Ticket: {ticket}")
-            
-            # --- SYNC TO SUPABASE ---
-            # --- SYNC TO SUPABASE ---
-            profit = 0.0
-            try:
-                if hasattr(result, 'deal') and result.deal > 0:
-                    deals = mt5.history_deals_get(ticket=result.deal)
-                    if deals and len(deals) > 0:
-                        profit = deals[0].profit
-                elif hasattr(result, 'profit'):
-                     profit = result.profit
-            except Exception as e:
-                logger.error(f"Error fetching close profit: {e}")
-            
-            _pi = state.open_positions.get(ticket)
-            if _pi:
-                _attribute_and_log_exit(int(ticket), _pi, result.price, profit)
-            db_manager.update_trade_close(int(ticket), result.price, profit, "Intraday_Close")
 
-            if ticket in state.open_positions:
-                pos_info = state.open_positions[ticket]
-                portfolio_manager.remove_exposure(symbol, pos_info.get('risk_pct', 0.0))
-                del state.open_positions[ticket]
-            if ticket in state.position_open_times:
-                del state.position_open_times[ticket]
-            
-            return True
-        else:
-            logger.error(f"Failed to close position: {result.comment}")
+@serialized_account_execution
+def close_intraday_partial_position(position, requested_volume: float) -> bool:
+    """Submit a partial close only after exact deal and remaining-volume verification."""
+    ticket, symbol = int(position.ticket), str(position.symbol)
+    try:
+        positions = mt5.positions_get(ticket=ticket)
+        if positions is None or len(positions) != 1:
+            reason = "position unavailable or ambiguous before intraday partial close"
+            state.execution_uncertain = True
+            if not write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER,
+                                         symbol, reason):
+                raise SystemExit("Intraday partial-close preflight latch persistence failed")
+            logger.critical(f"[CLOSE HALT] {symbol} #{ticket}: {reason}; new entries halted")
             return False
-            
+        live = positions[0]
+        if getattr(live, "magic", None) != MAGIC_NUMBER or live.symbol != symbol:
+            logger.error(f"[CLOSE] Refusing partial close for mismatched position {ticket}")
+            return False
+        requested, prior_volume = float(requested_volume), float(live.volume)
+        symbol_info = mt5.symbol_info(symbol)
+        min_volume = float(getattr(symbol_info, "volume_min", 0.01) or 0.01) if symbol_info else 0.01
+        if (not math.isfinite(requested) or requested < min_volume
+                or not math.isfinite(prior_volume) or requested > prior_volume + 1e-9):
+            logger.warning(f"[CLOSE] Invalid partial volume {requested} for {symbol} live={prior_volume}")
+            return False
+        tick = mt5.symbol_info_tick(symbol)
+        if tick is None:
+            logger.warning(f"[CLOSE] No quote for {symbol}; partial close not submitted")
+            return False
+        price = tick.bid if live.type == mt5.POSITION_TYPE_BUY else tick.ask
+        if not math.isfinite(float(price)) or float(price) <= 0:
+            logger.warning(f"[CLOSE] Invalid quote for {symbol}; partial close not submitted")
+            return False
+        filling = mt5.ORDER_FILLING_IOC
+        if symbol_info:
+            mode = symbol_info.filling_mode
+            filling = (
+                mt5.ORDER_FILLING_FOK if mode & 1 else
+                mt5.ORDER_FILLING_IOC if mode & 2 else
+                mt5.ORDER_FILLING_RETURN
+            )
+        request = {
+            "action": mt5.TRADE_ACTION_DEAL, "symbol": symbol,
+            "volume": requested,
+            "type": mt5.ORDER_TYPE_SELL if live.type == mt5.POSITION_TYPE_BUY else mt5.ORDER_TYPE_BUY,
+            "price": price, "position": ticket, "deviation": 20,
+            "magic": MAGIC_NUMBER, "comment": "PartialTP",
+            "type_filling": filling,
+        }
+        result = mt5.order_send(request)
+        outcome = reconcile_close_order_result(
+            mt5, result, ticket, symbol, MAGIC_NUMBER, requested, prior_volume
+        )
+        if outcome.status == ExecutionStatus.FILLED:
+            logger.info(
+                f"[PARTIAL TP] {symbol} #{ticket}: broker confirmed {outcome.filled_volume:.4f} "
+                f"closed; remaining={outcome.remaining_volume}"
+            )
+            return True
+        if outcome.status == ExecutionStatus.REJECTED:
+            logger.warning(f"[PARTIAL TP] Explicit broker rejection for {symbol} #{ticket}: {outcome.reason}")
+            return False
+        state.execution_uncertain = True
+        if not write_execution_latch(
+            DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, symbol,
+            f"intraday partial close unresolved; do not retry: {outcome.reason}",
+            outcome.order_ticket, outcome.deal_ticket, outcome.filled_volume,
+        ):
+            raise SystemExit("Intraday partial-close uncertainty latch persistence failed")
+        logger.critical(
+            f"[CLOSE HALT] {symbol} #{ticket}: {outcome.reason}; "
+            f"remaining={outcome.remaining_volume}; new entries halted"
+        )
+        return False
+    except SystemExit:
+        raise
+    except Exception as exc:
+        logger.error(f"[PARTIAL TP] {symbol} #{ticket} failed: {exc}")
+        return False
+
+@serialized_account_execution
+def close_position(position):
+    """Close only after the broker deal and exact remaining position are reconciled."""
+    try:
+        symbol, ticket, lot = position.symbol, int(position.ticket), float(position.volume)
+        tick = mt5.symbol_info_tick(symbol)
+        if tick is None:
+            logger.error(f"[CLOSE] No quote for {symbol}; position remains open")
+            return False
+        if position.type == mt5.POSITION_TYPE_BUY:
+            order_type, price = mt5.ORDER_TYPE_SELL, tick.bid
+        else:
+            order_type, price = mt5.ORDER_TYPE_BUY, tick.ask
+        if not math.isfinite(float(price)) or float(price) <= 0:
+            logger.error(f"[CLOSE] Invalid close quote for {symbol}; position remains open")
+            return False
+
+        request = {
+            "action": mt5.TRADE_ACTION_DEAL, "symbol": symbol, "volume": lot,
+            "type": order_type, "position": ticket, "price": price,
+            "deviation": 20, "magic": MAGIC_NUMBER, "comment": "Intraday_Close",
+            "type_time": mt5.ORDER_TIME_GTC, "type_filling": mt5.ORDER_FILLING_IOC,
+        }
+        # No spread gate on exits: the protective close must remain available.
+        result = mt5.order_send(request)
+        outcome = reconcile_close_order_result(
+            mt5, result, ticket, symbol, MAGIC_NUMBER, lot, lot
+        )
+
+        if outcome.status == ExecutionStatus.REJECTED:
+            logger.error(f"[CLOSE] Broker explicitly rejected {symbol} #{ticket}: {outcome.reason}")
+            return False
+        if outcome.status == ExecutionStatus.PARTIALLY_FILLED:
+            state.execution_uncertain = True
+            if ticket in state.open_positions and outcome.remaining_volume is not None:
+                state.open_positions[ticket]['lot_size'] = outcome.remaining_volume
+            saved = write_execution_latch(
+                DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, symbol,
+                f"intraday close partially filled; operator review required: {outcome.reason}",
+                outcome.order_ticket, outcome.deal_ticket, outcome.filled_volume,
+            )
+            if not saved:
+                raise SystemExit("Intraday partial-close latch persistence failed")
+            logger.critical(
+                f"[CLOSE REVIEW] {symbol} #{ticket}: filled {outcome.filled_volume:.4f}; "
+                f"remaining {outcome.remaining_volume}; new entries halted"
+            )
+            return False
+        if outcome.status != ExecutionStatus.FILLED:
+            state.execution_uncertain = True
+            saved = write_execution_latch(
+                DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, symbol,
+                f"intraday close execution unresolved; do not retry: {outcome.reason}",
+                outcome.order_ticket, outcome.deal_ticket, outcome.filled_volume,
+            )
+            if not saved:
+                raise SystemExit("Intraday close uncertainty latch persistence failed")
+            logger.critical(f"[CLOSE HALT] {symbol} #{ticket}: {outcome.reason}; new entries halted")
+            return False
+
+        profit = 0.0
+        try:
+            deals = mt5.history_deals_get(ticket=outcome.deal_ticket)
+            if deals and len(deals) == 1:
+                profit = float(getattr(deals[0], 'profit', 0.0) or 0.0)
+        except Exception as e:
+            logger.error(f"Error fetching close profit: {e}")
+
+        close_price = float(outcome.fill_price or price)
+        logger.info(f"[OK] Broker-confirmed close: {symbol} | Ticket: {ticket}")
+        # Broker close is confirmed, but retain local state if the DB write
+        # fails. The periodic close-history reconciler will retry persistence;
+        # this prevents losing the trade record after a transient DB outage.
+        if not db_manager.update_trade_close(int(ticket), close_price, profit, "Intraday_Close"):
+            logger.error(f"[CLOSE] Broker closed {symbol} #{ticket}, but DB persistence failed; retaining state for reconciliation")
+            return False
+        _pi = state.open_positions.get(ticket)
+        if _pi:
+            _attribute_and_log_exit(int(ticket), _pi, close_price, profit)
+            try:
+                portfolio_manager.remove_exposure(symbol, _pi.get('risk_pct', 0.0))
+            except Exception as cleanup_error:
+                logger.warning(f"[CLOSE] Exposure cleanup failed for #{ticket}: {type(cleanup_error).__name__}")
+            state.open_positions.pop(ticket, None)
+        state.position_open_times.pop(ticket, None)
+        return True
     except Exception as e:
         logger.error(f"Error closing position: {e}")
         return False
 
 def recover_existing_positions():
-    """
-    Recover existing MT5 positions on bot startup
-    
-    This ensures positions opened before bot stopped/crashed are managed properly
-    """
-    try:
-        positions = mt5.positions_get()
-        
-        if not positions:
-            logger.info("[RECOVERY] No existing positions found")
-            return
-        
-        logger.info(f"[RECOVERY] Found {len(positions)} existing positions - recovering...")
-        
-        recovered_count = 0
-        old_positions_count = 0
-        
-        for pos in positions:
-            ticket = pos.ticket
-            symbol = pos.symbol
-            
-            # Track ALL positions for equity accuracy (not just our magic)
-            if hasattr(pos, 'magic') and pos.magic != MAGIC_NUMBER:
-                # External position (from manual trade or other bot)
-                ext_pnl = pos.profit
-                logger.warning(
-                    f"[RECOVERY] EXTERNAL position detected: {symbol} "
-                    f"lot={pos.volume} P&L=${ext_pnl:.2f} magic={pos.magic} "
-                    f"-- will affect equity but NOT managed by this bot"
-                )
-                continue  # Don't manage it, just note it
+    """Recover only from a complete broker snapshot; never treat None as empty."""
+    snapshot = read_strategy_exposure_snapshot(mt5, MAGIC_NUMBER)
+    recovery_halt = not snapshot.ok
+    if recovery_halt:
+        state.execution_uncertain = True
+        if not write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER,
+                                     "STARTUP_RECOVERY", snapshot.reason):
+            raise SystemExit("Intraday startup recovery latch persistence failed")
+        logger.critical(f"[RECOVERY HALT] {snapshot.reason}; new entries disabled")
+    positions = snapshot.positions
+    pending_orders = snapshot.pending_orders
+    if pending_orders:
+        recovery_halt = True
+        state.execution_uncertain = True
+        reason = f"{len(pending_orders)} strategy-owned pending order(s) require startup reconciliation"
+        if not write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER,
+                                     "PENDING_ORDERS", reason):
+            raise SystemExit("Intraday pending-order recovery latch persistence failed")
+        logger.critical(f"[RECOVERY HALT] {reason}; new entries disabled")
 
-            if hasattr(pos, 'magic') and pos.magic == MAGIC_NUMBER:
-                # Reconstruct position info
-                direction = "BUY" if pos.type == mt5.POSITION_TYPE_BUY else "SELL"
-                
-                # Get current market data for ATR
-                df = get_market_data(symbol, config.ENTRY_TF, 50)
+    if not positions:
+        if snapshot.positions_available:
+            logger.info("[RECOVERY] Broker confirms no strategy-owned open positions")
+        else:
+            logger.critical("[RECOVERY] Broker position state unavailable; no recovery assumptions made")
+        return not recovery_halt
+
+    logger.info(f"[RECOVERY] Recovering {len(positions)} broker-confirmed position(s)")
+    recovered_count = 0
+    old_positions_count = 0
+
+    for pos in positions:
+        ticket, symbol = pos.ticket, pos.symbol
+        direction = "BUY" if pos.type == mt5.POSITION_TYPE_BUY else "SELL"
+        position_open_time = datetime.fromtimestamp(pos.time, tz=timezone.utc)
+        duration_hours = (datetime.now(timezone.utc) - position_open_time).total_seconds() / 3600
+
+        if not pos.sl or float(pos.sl) <= 0:
+            recovery_halt = True
+            state.execution_uncertain = True
+            reason = f"strategy position {ticket} ({symbol}) has no broker-side stop loss"
+            if not write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER,
+                                         symbol, reason):
+                raise SystemExit("Intraday missing-stop recovery latch persistence failed")
+            logger.critical(f"[RECOVERY HALT] {reason}; position remains under management")
+
+        df = get_market_data(symbol, config.ENTRY_TF, 50)
+        atr = 0.0
+        if df is not None:
+            try:
+                atr = float(calculate_atr(df['high'], df['low'], df['close'],
+                                          config.ATR_PERIOD).iloc[-1])
+            except Exception:
                 atr = 0.0
-                if df is not None:
-                    atr = calculate_atr(df['high'], df['low'], df['close'], config.ATR_PERIOD).iloc[-1]
-                
-                # Calculate position duration
-                position_open_time = datetime.fromtimestamp(pos.time, tz=timezone.utc)
-                duration_hours = (datetime.now(timezone.utc) - position_open_time).total_seconds() / 3600
-                
-                # Add to state
-                state.open_positions[ticket] = {
-                    'symbol': symbol,
-                    'direction': direction,
-                    'entry_price': pos.price_open,
-                    'initial_sl': pos.sl,       # * Store recovered SL as Initial
-                    'stop_loss': pos.sl,
-                    'tp1': pos.tp,
-                    'lot_size': pos.volume,
-                    'atr': atr,
-                    'strategy': 'RECOVERED',  # Mark as recovered
-                    'opened_at': position_open_time,
-                    'breakeven_done': False,  # Will be checked by management
-                    'trailing_done': False,   # Will be checked by management
-                    'trailing_active': False  # Will be activated if criteria met
-                }
-                
-                state.position_open_times[ticket] = position_open_time
-                
-                logger.info(f"[RECOVERY] {symbol} {direction} | Ticket: {ticket} | Duration: {duration_hours:.1f}h | P&L: ${pos.profit:.2f}")
-                
-                # Warn if position is older than max duration
-                if duration_hours > config.MAX_POSITION_DURATION_HOURS:
-                    logger.warning(f"[WARNING] Position {ticket} ({symbol}) has been open for {duration_hours:.1f}h (max: {config.MAX_POSITION_DURATION_HOURS}h)")
-                    logger.warning(f"[WARNING] This position will be auto-closed by duration management")
-                    old_positions_count += 1
-                
-                recovered_count += 1
-        
-        logger.info(f"[RECOVERY] Successfully recovered {recovered_count} positions")
-        
-        # Log warnings
-        if old_positions_count > 0:
-            logger.warning(f"[WARNING] {old_positions_count} positions exceed max duration - will be closed soon")
-        
-        # Log current exposure
-        if recovered_count > 0:
-            total_exposure = sum(pos.profit for pos in positions if hasattr(pos, 'magic') and pos.magic == MAGIC_NUMBER)
-            logger.info(f"[RECOVERY] Total P&L from recovered positions: ${total_exposure:.2f}")
-            logger.info(f"[RECOVERY] These positions will now be managed (breakeven, trailing, session close)")
-            
-    except Exception as e:
-        logger.error(f"[ERROR] Failed to recover existing positions: {e}", exc_info=True)
+
+        state.open_positions[ticket] = {
+            'symbol': symbol, 'direction': direction,
+            'entry_price': pos.price_open, 'initial_sl': pos.sl,
+            'stop_loss': pos.sl, 'tp1': pos.tp, 'lot_size': pos.volume,
+            'atr': atr, 'strategy': 'RECOVERED',
+            'opened_at': position_open_time,
+            'breakeven_done': False, 'trailing_done': False,
+            'trailing_active': False,
+        }
+        state.position_open_times[ticket] = position_open_time
+        recovered_count += 1
+        if duration_hours > config.MAX_POSITION_DURATION_HOURS:
+            old_positions_count += 1
+            logger.warning(f"[RECOVERY] Position {ticket} exceeds max duration ({duration_hours:.1f}h)")
+
+        logger.info(f"[RECOVERY] {symbol} {direction} | Ticket: {ticket} | "
+                    f"Duration: {duration_hours:.1f}h | P&L: ${pos.profit:.2f}")
+
+    logger.info(f"[RECOVERY] Broker-confirmed recovery complete: {recovered_count} position(s)")
+    if old_positions_count:
+        logger.warning(f"[RECOVERY] {old_positions_count} position(s) exceed configured duration")
+    return not recovery_halt
 
 def check_session_based_exits():
-    """Close positions before session closes"""
+    """Close only this strategy's positions before configured session closes.
+
+    Multiple strategy workers can share one MT5 account. A broad positions_get()
+    result must never let this worker close another strategy's exposure.
+    """
     if not state.last_session_close_check or (datetime.now(timezone.utc) - state.last_session_close_check).total_seconds() > 300:
         current_hour = datetime.now(timezone.utc).hour
-        
+
+        def close_owned_positions(session_name: str) -> None:
+            try:
+                positions = mt5.positions_get()
+            except Exception as exc:
+                logger.error(f"[FINISH] {session_name} position query failed ({type(exc).__name__}); no positions closed")
+                return
+            if positions is None:
+                logger.error(f"[FINISH] {session_name} position query unavailable; no positions closed")
+                return
+            owned_positions = [pos for pos in positions if getattr(pos, "magic", None) == MAGIC_NUMBER]
+            if owned_positions:
+                logger.info(f"[FINISH] {session_name} close - closing {len(owned_positions)} owned position(s)")
+            for pos in owned_positions:
+                close_position(pos)
+
         if config.AUTO_CLOSE_BEFORE_LONDON_CLOSE and current_hour == config.LONDON_CLOSE_HOUR:
-            positions = mt5.positions_get()
-            if positions:
-                logger.info("[FINISH] London close - closing all positions")
-                for pos in positions:
-                    close_position(pos)
-        
+            close_owned_positions("London")
+
         if config.AUTO_CLOSE_BEFORE_NY_CLOSE and current_hour == config.NY_CLOSE_HOUR:
-            positions = mt5.positions_get()
-            if positions:
-                logger.info("[FINISH] NY close - closing all positions")
-                for pos in positions:
-                    close_position(pos)
-        
+            close_owned_positions("New York")
+
         state.last_session_close_check = datetime.now(timezone.utc)
 
 def update_closed_trades():
-    """Update closed trades in database"""
+    """Finalize each intraday position once, after broker-confirmed full closure.
+
+    MT5 history is account-wide and includes partial closes. Never count a
+    closing deal repeatedly or discard management state while the position
+    still exists at the broker.
+    """
     try:
         from_date = datetime.now(timezone.utc) - timedelta(hours=1)
-        deals = mt5.history_deals_get(from_date, datetime.now(timezone.utc))
-        
-        if not deals:
+        recent_deals = mt5.history_deals_get(from_date, datetime.now(timezone.utc))
+        if recent_deals is None or not recent_deals:
             return
-        
-        for deal in deals:
-            if deal.entry == mt5.DEAL_ENTRY_OUT:
-                profit = deal.profit
-                state.daily_pnl += profit
-                
-                # Retrieve Account Equity for precise RR calc
-                account_info = mt5.account_info()
-                equity = account_info.equity if account_info else 10000.0
-                
-                # Update Edge Mode Engine
-                ticket = deal.position_id
-                if ticket in state.open_positions:
-                    pos_data = state.open_positions[ticket]
-                    risk_percent = state.current_risk_percent / 100.0
-                    projected_risk_amount = equity * risk_percent
-                    if projected_risk_amount <= 0: projected_risk_amount = 1.0
-                    
-                    # Edge Mode Engine updated based on portfolio RR outcome
-                    realized_rr = profit / projected_risk_amount
-                    
-                    # Update stack budget cleanup if closed
-                    if hasattr(pos_data, 'symbol') and pos_data['symbol'] in state.narrative_stacks:
-                        # Reduce consumed risk as capital is freed, limit to 0
-                        stk = state.narrative_stacks[pos_data['symbol']]
-                        stk['consumed_risk'] = max(0.0, stk['consumed_risk'] - risk_percent)
 
+        # State ownership plus exact position_id/symbol identifies our trade.
+        # The closing deal's magic can differ for a manual close, so it is not
+        # used as the sole ownership test.
+        candidates = set()
+        for deal in recent_deals:
+            try:
+                ticket = int(getattr(deal, "position_id", 0) or 0)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            pos_info = state.open_positions.get(ticket)
+            if not isinstance(pos_info, dict) or ticket <= 0:
+                continue
+            if getattr(deal, "symbol", None) != pos_info.get("symbol"):
+                continue
+            if getattr(deal, "entry", None) in (
+                getattr(mt5, "DEAL_ENTRY_OUT", 1),
+                getattr(mt5, "DEAL_ENTRY_OUT_BY", 3),
+            ):
+                candidates.add(ticket)
+
+        close_entries = {
+            getattr(mt5, "DEAL_ENTRY_OUT", 1),
+            getattr(mt5, "DEAL_ENTRY_OUT_BY", 3),
+        }
+        for ticket in candidates:
+            try:
+                live_position = mt5.positions_get(ticket=ticket)
+            except Exception as exc:
+                logger.warning(f"[CLOSE SYNC] Position #{ticket} lookup failed ({type(exc).__name__}); retaining state")
+                continue
+            if live_position is None:
+                logger.warning(f"[CLOSE SYNC] Position #{ticket} broker lookup unavailable; retaining state")
+                continue
+            if len(live_position) > 0:
+                # Partial close: the position is still live. Do not count P&L
+                # or remove exposure until the final close is confirmed.
+                continue
+
+            try:
+                position_deals = mt5.history_deals_get(position=ticket)
+            except Exception as exc:
+                logger.warning(f"[CLOSE SYNC] Deal history for #{ticket} failed ({type(exc).__name__}); retaining state")
+                continue
+            if position_deals is None:
+                logger.warning(f"[CLOSE SYNC] Deal history for #{ticket} unavailable; retaining state")
+                continue
+
+            pos_info = state.open_positions.get(ticket)
+            if not isinstance(pos_info, dict):
+                continue
+            symbol = pos_info.get("symbol")
+            closing_deals = [
+                deal for deal in position_deals
+                if getattr(deal, "position_id", None) == ticket
+                and getattr(deal, "symbol", None) == symbol
+                and getattr(deal, "entry", None) in close_entries
+            ]
+            if not closing_deals:
+                logger.warning(f"[CLOSE SYNC] No exact close deal for #{ticket}; retaining state")
+                continue
+
+            try:
+                profit = sum(float(getattr(deal, "profit", 0.0) or 0.0) for deal in closing_deals)
+                if not math.isfinite(profit):
+                    raise ValueError("non-finite realised P&L")
+                last_close = max(
+                    closing_deals,
+                    key=lambda deal: (
+                        getattr(deal, "time_msc", 0) or 0,
+                        getattr(deal, "time", 0) or 0,
+                        getattr(deal, "ticket", 0) or 0,
+                    ),
+                )
+                close_price = float(getattr(last_close, "price", 0.0) or 0.0)
+                if not math.isfinite(close_price) or close_price <= 0:
+                    raise ValueError("invalid broker close price")
+            except (TypeError, ValueError, OverflowError) as exc:
+                logger.warning(f"[CLOSE SYNC] Invalid close history for #{ticket} ({exc}); retaining state")
+                continue
+
+            # Persist first. A failed DB write keeps the position state so
+            # the idempotent close update can be retried on the next cycle.
+            if not db_manager.update_trade_close(ticket, close_price, profit, "Intraday_Close"):
+                logger.error(f"[CLOSE SYNC] Database close update failed for #{ticket}; retaining state")
+                continue
+
+            # Remove the in-memory record immediately after durable persistence.
+            # Optional analytics below must never make the same close count twice.
+            open_time = state.position_open_times.pop(ticket, None)
+            state.open_positions.pop(ticket, None)
+            state.daily_pnl += profit
+            try:
+                portfolio_manager.remove_exposure(symbol, pos_info.get("risk_pct", 0.0))
+            except Exception as exc:
+                logger.warning(f"[CLOSE SYNC] Exposure cleanup failed for #{ticket}: {type(exc).__name__}")
+
+            if open_time:
+                try:
+                    close_time = datetime.fromtimestamp(
+                        getattr(last_close, "time", time.time()), tz=timezone.utc
+                    )
+                    duration_hours = max(0.0, (close_time - open_time).total_seconds() / 3600)
+                    state.total_position_duration_hours += duration_hours
+                    state.closed_positions_count += 1
+                    logger.info(
+                        f"[STATUS] Position {symbol} #{ticket} fully closed | "
+                        f"Duration: {duration_hours:.2f} hours | P/L: ${profit:.2f}"
+                    )
+                except Exception as exc:
+                    logger.warning(f"[CLOSE SYNC] Duration analytics failed for #{ticket}: {type(exc).__name__}")
+
+            try:
+                risk_percent = state.current_risk_percent / 100.0
+                account_info = mt5.account_info()
+                equity = account_info.equity if account_info else 0.0
+                projected_risk_amount = equity * risk_percent
+                if projected_risk_amount > 0:
+                    realized_rr = profit / projected_risk_amount
                     if profit > 0:
                         edge_engine.update_mode("WIN", realized_rr)
                     elif profit < 0:
                         edge_engine.update_mode("LOSS", 0.0)
-                        
-                # Track duration
-                if ticket in state.position_open_times:
-                    open_time = state.position_open_times[ticket]
-                    close_time = datetime.fromtimestamp(deal.time, tz=timezone.utc)
-                    duration_hours = (close_time - open_time).total_seconds() / 3600
-                    state.total_position_duration_hours += duration_hours
-                    state.closed_positions_count += 1
-                    
-                    logger.info(f"[STATUS] Position closed | Duration: {duration_hours:.2f} hours | P/L: ${profit:.2f}")
-                    
-                    del state.position_open_times[ticket]
-                
-                # Clean up
-                if ticket in state.open_positions:
-                    pos_info = state.open_positions[ticket]
-                    portfolio_manager.remove_exposure(pos_info['symbol'], pos_info.get('risk_pct', 0.0))
-                    del state.open_positions[ticket]
-                
+            except Exception as exc:
+                logger.warning(f"[CLOSE SYNC] Outcome analytics failed for #{ticket}: {type(exc).__name__}")
+
     except Exception as e:
         logger.error(f"Error updating closed trades: {e}")
 
@@ -4517,6 +4868,10 @@ def intraday_trading_session():
         logger.error(f"Failed to get initial account info: {e}")
         state.daily_start_equity = 0.0
 
+    if state.daily_start_equity <= 0:
+        logger.critical("[RISK HALT] Durable daily equity baseline unavailable at startup; refusing to run.")
+        return
+
     # HEARTBEAT FIRST -- `is_running=true` must never exist without a fresh
     # bot_heartbeats row behind it. The loop's heartbeat runs on an interval
     # that starts at loop entry, so claiming "running" before the first beat
@@ -4565,14 +4920,25 @@ def intraday_trading_session():
                 state.daily_start_equity = risk_limits.load_or_init_daily_baseline(
                     DATA_DIR, account_info.equity, current_day)
 
+            if not account_info or state.daily_start_equity <= 0:
+                logger.critical("[RISK HALT] Durable daily equity baseline unavailable; stopping intraday engine.")
+                break
+
             # --- WEEKLY BASELINE (restart-safe, rolls on a real ISO week) ---
             # The weekly loss limit the public site advertises had no
             # implementation anywhere before this. See risk_limits.py.
             if account_info:
                 _wk = risk_limits.iso_week_key()
                 if getattr(state, 'weekly_key', None) != _wk:
-                    state.weekly_start_equity, state.weekly_key = risk_limits.load_or_init_weekly_baseline(
-                        DATA_DIR, account_info.equity, _wk)
+                    try:
+                        state.weekly_start_equity, state.weekly_key = risk_limits.load_or_init_weekly_baseline(
+                            DATA_DIR, account_info.equity, _wk)
+                    except risk_limits.BaselineIntegrityError as baseline_error:
+                        logger.critical(f"[RISK HALT] Weekly baseline cannot be trusted: {baseline_error}")
+                        send_telegram_message(
+                            f"RISK HALT: weekly baseline is corrupt or unavailable. "
+                            f"Trading stopped pending operator review: {baseline_error}")
+                        break
                     logger.info(f"[BASELINE] Weekly start equity ${state.weekly_start_equity:,.2f} for {_wk}")
 
             # 1. Connection Check
@@ -4584,7 +4950,14 @@ def intraday_trading_session():
                     logger.error("Failed to reconnect")
                     time.sleep(60)
                 continue
-                
+
+            demo_ok, demo_reason = risk_limits.validate_demo_account(account_info)
+            if not demo_ok:
+                logger.critical(f"[DEMO SAFETY] Runtime account-mode change detected: {demo_reason}; stopping engine.")
+                send_telegram_message(f"DEMO SAFETY STOP: {demo_reason}")
+                mt5.shutdown()
+                break
+
             # 2. Heartbeat (non-blocking -- never freeze scan loop)
             if time.time() - last_heartbeat >= config.HEARTBEAT_INTERVAL:
                 last_heartbeat = time.time()
@@ -4690,8 +5063,32 @@ def intraday_trading_session():
                 _t4.Thread(target=sync_active_positions_to_db, daemon=True).start()
 
             # 8. Trade Entry Logic -- KILL ZONE GATE
-            open_positions = mt5.positions_get()
-            current_open_count = len(open_positions) if open_positions else 0
+            try:
+                open_positions = mt5.positions_get()
+            except Exception as exc:
+                open_positions = None
+                _position_read_reason = f"runtime positions_get failed ({type(exc).__name__})"
+            else:
+                _position_read_reason = "runtime positions_get returned None"
+
+            if open_positions is None:
+                state.execution_uncertain = True
+                if not write_execution_latch(
+                    DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER,
+                    "RUNTIME_EXPOSURE", _position_read_reason
+                ):
+                    raise SystemExit("Intraday runtime exposure latch persistence failed")
+                logger.critical(f"[ENTRY HALT] {_position_read_reason}; new entries disabled")
+                time.sleep(5)
+                continue
+
+            # This worker's strategy limit and stacking logic must not consume
+            # or act on positions belonging to another strategy on the account.
+            open_positions = [
+                position for position in open_positions
+                if getattr(position, "magic", None) == MAGIC_NUMBER
+            ]
+            current_open_count = len(open_positions)
 
             # Rollover blackout: 21:30-23:00 UTC (US close + spread spikes)
             _ru_h = datetime.now(timezone.utc).hour

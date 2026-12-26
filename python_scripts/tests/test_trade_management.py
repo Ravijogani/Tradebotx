@@ -223,5 +223,42 @@ def t17():
 check("the target is only ever extended, never pulled closer", t17)
 
 
+# ---------- failed broker stop modifications must remain retryable ----------
+def t18():
+    # A rejected SL modification is not a completed breakeven transition.
+    # The next management cycle must be allowed to retry; only a confirmed
+    # modify_position() may latch the ticket or persist be_moved=True.
+    i = SRC.find('if modify_position(ticket, _be_plan[\'sl\'], tp):')
+    assert i > 0, "structural breakeven modification path not found"
+    j = SRC.find('elif (r_multiple >= config.BREAKEVEN_TRIGGER_RR', i)
+    assert j > i, "breakeven failure branch boundary not found"
+    body = SRC[i:j]
+    failure = body.split('else:', 1)[-1]
+    assert 'state.be_moved.add(ticket)' not in failure, "failed broker modification is still latched as breakeven complete"
+    assert "update_metadata(ticket, {'be_moved': True})" not in failure, "failed broker modification is still persisted as complete"
+    assert 'will retry on the next cycle' in failure, "failure path does not explain that retry is expected"
+check("failed breakeven modification remains retryable", t18)
+
+
+# ---------- partial close fills must not be retried as full requests ----------
+def t19():
+    i = SRC.find('def close_partial_position(')
+    assert i > 0, "hybrid partial-close function not found"
+    j = SRC.find('\ndef ', i + 5)
+    body = SRC[i:j]
+    assert 'reconcile_close_order_result(' in body, "hybrid partial close bypasses broker reconciliation"
+    assert 'outcome.status == ExecutionStatus.FILLED' in body, "hybrid does not distinguish a confirmed requested close"
+    assert 'outcome.status == ExecutionStatus.REJECTED' in body, "hybrid does not isolate safe explicit rejections"
+    assert 'state.execution_uncertain = True' in body, "hybrid does not latch partial/ambiguous close outcomes"
+    intraday = open(_pl.Path(__file__).resolve().parent.parent / 'intraday.py', encoding='utf-8').read()
+    i2 = intraday.index('def close_intraday_partial_position(')
+    j2 = intraday.find('\ndef ', i2 + 10)
+    intraday_close = intraday[i2: j2 if j2 >= 0 else len(intraday)]
+    assert 'reconcile_close_order_result(' in intraday_close, "intraday partial close bypasses broker reconciliation"
+    assert 'write_execution_latch(' in intraday_close, "intraday partial close does not latch uncertain outcomes"
+    assert 'close_intraday_partial_position(pos, close_half_volume)' in intraday, "intraday manager bypasses safe partial-close path"
+check("hybrid and intraday partial closes are not blindly retried", t19)
+
+
 print(f"\n{passed} passed, {failed} failed")
 raise SystemExit(1 if failed else 0)

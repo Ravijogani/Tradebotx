@@ -76,5 +76,22 @@ def t9():
     assert not ok and 'GBP' in why, (ok,why)
 check("cross pairs net correctly; 3rd long-GBP blocked", t9)
 
+
+def t10():
+    net=net_currency_exposure([
+        {'symbol':'EURUSDm','direction':'BUY','risk':0.0},
+        {'symbol':'GBPUSDm','direction':'BUY','risk':0.25},
+    ])
+    assert net['EUR']==0.0 and net['GBP']==0.25 and net['USD']==-0.25, net
+check("explicit zero-risk position contributes zero currency exposure", t10)
+
+def t11():
+    try:
+        net_currency_exposure([{'symbol':'EURUSDm','direction':'BUY','risk':-0.1}])
+    except ValueError:
+        return
+    assert False, "negative currency risk must be rejected"
+check("negative risk weights are rejected", t11)
+
 print(f"\n{p} passed, {f} failed")
 raise SystemExit(1 if f else 0)

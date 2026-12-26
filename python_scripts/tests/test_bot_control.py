@@ -1,9 +1,10 @@
 import pathlib as _pl
 _SCRIPTS = _pl.Path(__file__).resolve().parent.parent  # python_scripts/
-import sys, time
+import sys, time, os
 sys.path.insert(0, str(_SCRIPTS))
 import bot_control as bc
 
+_original_mt5_account_id = os.environ.pop('MT5_ACCOUNT_ID', None)
 passed = failed = 0
 def check(name, cond):
     global passed, failed
@@ -128,6 +129,71 @@ class CountingSupabase(FakeSupabase):
 sb = CountingSupabase({'platform_settings': [], 'user_strategies': [{'is_running': True}]})
 for _ in range(5): bc.check_remote_stop(sb, 'u1', 's1')
 check("platform_settings read is cached across loops (1 fetch, not 5)", sb.calls == 1)
+
+# --- exact MT5 vault-account binding ---
+reset_cache()
+os.environ['MT5_ACCOUNT_ID'] = 'account-selected-at-start'
+sb = FakeSupabase({
+    'platform_settings': [],
+    'user_strategies': [{
+        'is_running': True,
+        'status': 'running',
+        'mt5_account_id': 'different-account',
+    }],
+})
+sig = bc.check_remote_stop(sb, 'u1', 's1')
+check("worker bound to different vault account -> immediate StopSignal",
+      sig is not None and sig.reason == 'account_binding_mismatch')
+
+reset_cache()
+sb = FakeSupabase({
+    'platform_settings': [],
+    'user_strategies': [{
+        'is_running': True,
+        'status': 'running',
+        'mt5_account_id': 'account-selected-at-start',
+    }],
+    'user_mt5_accounts': [{'is_active': True}],
+})
+check("worker and persisted MT5 account IDs match -> no stop",
+      bc.check_remote_stop(sb, 'u1', 's1') is None)
+
+reset_cache()
+sb = FakeSupabase({
+    'platform_settings': [],
+    'user_strategies': [{
+        'is_running': True,
+        'status': 'running',
+        'mt5_account_id': 'account-selected-at-start',
+    }],
+    'user_mt5_accounts': [{'is_active': False}],
+})
+sig = bc.check_remote_stop(sb, 'u1', 's1')
+check("deactivated bound MT5 account -> immediate StopSignal",
+      sig is not None and sig.reason == 'account_inactive')
+
+reset_cache()
+sb = FakeSupabase({
+    'platform_settings': [],
+    'user_strategies': [{
+        'is_running': True,
+        'status': 'running',
+        'mt5_account_id': 'account-selected-at-start',
+    }],
+    'user_mt5_accounts': [],
+})
+sig = bc.check_remote_stop(sb, 'u1', 's1')
+check("deleted bound MT5 account -> immediate StopSignal",
+      sig is not None and sig.reason == 'account_inactive')
+
+if _original_mt5_account_id is None:
+    os.environ.pop('MT5_ACCOUNT_ID', None)
+else:
+    os.environ['MT5_ACCOUNT_ID'] = _original_mt5_account_id
+
+_bot_control_source = (_SCRIPTS / "bot_control.py").read_text(encoding="utf-8")
+check("startup confirmation update is scoped to the same MT5 account",
+      ".eq('mt5_account_id', expected_account_id)" in _bot_control_source)
 
 print(f"\n{passed} passed, {failed} failed")
 sys.exit(1 if failed else 0)

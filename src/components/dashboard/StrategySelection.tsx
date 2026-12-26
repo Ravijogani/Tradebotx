@@ -20,6 +20,7 @@ interface UserStrategy {
   id: string;
   strategy_id: string;
   is_running: boolean;
+  status: string | null;
   started_at: string | null;
   stopped_at: string | null;
 }
@@ -100,21 +101,31 @@ export const StrategySelection = () => {
       setSetupApproved(true);
 
       // Get user's plan
-      const { data: subscription } = await supabase
+      const { data: subscription, error: subscriptionError } = await supabase
         .from("user_subscriptions")
         .select("plans(plan_type)")
         .eq("user_id", user.id)
         .single();
 
-      const planType = subscription?.plans?.plan_type || "free";
+      if (subscriptionError) throw subscriptionError;
+      const planType = subscription?.plans?.plan_type;
+      const planOrder = ["free", "pro", "enterprise"] as const;
+      const planRanks: Record<(typeof planOrder)[number], number> = { free: 0, pro: 1, enterprise: 2 };
+      if (!planType || !(planType in planRanks)) {
+        throw new Error("Your subscription plan could not be verified. Please contact support.");
+      }
       setUserPlan(planType);
 
-      // Get available strategies for user's plan
+      // Higher plans inherit the strategy catalogue of lower tiers.
+      const allowedPlanTypes = planOrder.slice(0, planRanks[planType as (typeof planOrder)[number]] + 1);
+
+      // This is only a presentation filter. The Edge Functions independently
+      // enforce the same entitlement before any worker can be started.
       const { data: strategiesData, error: strategiesError } = await supabase
         .from("strategies")
         .select("*")
         .eq("is_active", true)
-        .or(`plan_type.eq.${planType},plan_type.eq.free`);
+        .in("plan_type", allowedPlanTypes);
 
       if (strategiesError) throw strategiesError;
       setStrategies(strategiesData || []);
@@ -271,12 +282,23 @@ export const StrategySelection = () => {
     }
   };
 
-  const isStrategyRunning = (strategyId: string) => {
-    return userStrategies.some(us => us.strategy_id === strategyId && us.is_running);
+  const getTrackedUserStrategy = (strategyId: string) => {
+    return userStrategies.find(us => us.strategy_id === strategyId);
   };
 
-  const getRunningUserStrategy = (strategyId: string) => {
-    return userStrategies.find(us => us.strategy_id === strategyId && us.is_running);
+  const isStrategyRunning = (strategyId: string) => {
+    const state = getTrackedUserStrategy(strategyId);
+    return !!state && (state.is_running || state.status === "running");
+  };
+
+  const isStrategyBusy = (strategyId: string) => {
+    const state = getTrackedUserStrategy(strategyId);
+    if (!state) return false;
+    if (state.is_running || ["running", "stopping"].includes(state.status || "")) return true;
+    // A lost start acknowledgement must not leave the UI permanently disabled.
+    // The server independently permits a retry after this same two-minute grace.
+    return state.status === "starting" && !!state.started_at &&
+      Date.now() - new Date(state.started_at).getTime() < 120000;
   };
 
   if (loading) {
@@ -345,7 +367,8 @@ export const StrategySelection = () => {
             ) : (
               strategies.map((strategy) => {
                 const running = isStrategyRunning(strategy.id);
-                const userStrategy = getRunningUserStrategy(strategy.id);
+                const busy = isStrategyBusy(strategy.id);
+                const userStrategy = getTrackedUserStrategy(strategy.id);
                 const isLoading = actionLoading === strategy.id || actionLoading === userStrategy?.id;
 
                 return (
@@ -355,15 +378,15 @@ export const StrategySelection = () => {
                         <div className="flex-1">
                           <div className="flex items-center gap-2">
                             <CardTitle className="text-lg">{strategy.name}</CardTitle>
-                            {running && (
-                              <Badge className="bg-green-500/10 text-green-500 border-green-500/20">
-                                <CheckCircle className="w-3 h-3 mr-1" />
-                                Running
+                            {busy && (
+                              <Badge className={running ? "bg-green-500/10 text-green-500 border-green-500/20" : "bg-amber-500/10 text-amber-600 border-amber-500/20"}>
+                                {running ? <CheckCircle className="w-3 h-3 mr-1" /> : <Clock className="w-3 h-3 mr-1" />}
+                                {userStrategy?.status === "stopping" ? "Stopping" : running ? "Running" : "Starting"}
                               </Badge>
                             )}
                           </div>
                           <CardDescription className="mt-2">{strategy.description}</CardDescription>
-                          {running && userStrategy?.started_at && (
+                          {busy && userStrategy?.started_at && (
                             <p className="text-xs text-muted-foreground mt-2">
                               Started: {new Date(userStrategy.started_at).toLocaleString()}
                             </p>
@@ -376,7 +399,7 @@ export const StrategySelection = () => {
                     </CardHeader>
                     <CardContent>
                       <div className="flex gap-2">
-                        {!running ? (
+                        {!busy ? (
                           <Button
                             onClick={() => handleStartStrategy(strategy.id, strategy.name)}
                             disabled={isLoading}
@@ -397,11 +420,11 @@ export const StrategySelection = () => {
                         ) : (
                           <Button
                             onClick={() => handleStopStrategy(userStrategy!.id, strategy.name)}
-                            disabled={isLoading}
+                            disabled={isLoading || userStrategy?.status === "stopping"}
                             variant="destructive"
                             className="gap-2"
                           >
-                            {isLoading ? (
+                            {isLoading || userStrategy?.status === "stopping" ? (
                               <>
                                 <Loader2 className="w-4 h-4 animate-spin" />
                                 Stopping...

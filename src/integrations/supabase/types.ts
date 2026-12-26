@@ -1427,6 +1427,10 @@ export type Database = {
           created_at: string
           id: string
           is_running: boolean
+          mt5_account_id: string | null
+          mt5_account_snapshot: Json | null
+          start_reservation_consumed_at: string | null
+          start_reservation_token: string | null
           started_at: string | null
           status: string | null
           stopped_at: string | null
@@ -1438,6 +1442,10 @@ export type Database = {
           created_at?: string
           id?: string
           is_running?: boolean
+          mt5_account_id?: string | null
+          mt5_account_snapshot?: Json | null
+          start_reservation_consumed_at?: string | null
+          start_reservation_token?: string | null
           started_at?: string | null
           status?: string | null
           stopped_at?: string | null
@@ -1449,6 +1457,10 @@ export type Database = {
           created_at?: string
           id?: string
           is_running?: boolean
+          mt5_account_id?: string | null
+          mt5_account_snapshot?: Json | null
+          start_reservation_consumed_at?: string | null
+          start_reservation_token?: string | null
           started_at?: string | null
           status?: string | null
           stopped_at?: string | null
@@ -1680,6 +1692,43 @@ export type Database = {
           p_user_id: string
         }
         Returns: string
+      }
+      create_mt5_account: {
+        Args: {
+          p_user_id: string
+          p_account_name: string
+          p_account_size: number
+          p_broker_name: string | null
+          p_is_primary?: boolean
+          p_mt5_account: string
+          p_mt5_password: string
+          p_mt5_server: string
+        }
+        Returns: Json
+      }
+      delete_mt5_account: {
+        Args: { p_account_id: string }
+        Returns: Json
+      }
+      reserve_strategy_slot: {
+        Args: { p_mt5_account_id: string; p_strategy_id: string }
+        Returns: Json
+      }
+      consume_strategy_start_reservation: {
+        Args: {
+          p_mt5_account_id: string
+          p_reservation_token: string
+          p_strategy_id: string
+        }
+        Returns: boolean
+      }
+      set_mt5_account_active: {
+        Args: { p_account_id: string; p_is_active: boolean }
+        Returns: Json
+      }
+      set_primary_mt5_account: {
+        Args: { p_account_id: string }
+        Returns: Json
       }
       notify_trial_expiring: { Args: never; Returns: undefined }
       process_referral_signup: {

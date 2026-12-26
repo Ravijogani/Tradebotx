@@ -13,7 +13,7 @@ export const Footer = () => {
               <span className="text-lg sm:text-xl font-bold">TradeBotX</span>
             </Link>
             <p className="text-muted-foreground text-sm">
-              Advanced AI-powered trading automation platform for forex and crypto traders.
+              MT5-connected trading automation for Gold, Forex and broker-supported crypto instruments.
             </p>
           </div>
 
@@ -30,7 +30,7 @@ export const Footer = () => {
           <div>
             <h3 className="font-semibold mb-3 sm:mb-4 text-sm sm:text-base">Support</h3>
             <ul className="space-y-2 text-sm text-muted-foreground">
-              <li><a href="https://t.me/tradebotxsupport" target="_blank" rel="noopener noreferrer" className="hover:text-primary transition-colors">Telegram Support (24/7)</a></li>
+              <li><a href="https://t.me/tradebotxsupport" target="_blank" rel="noopener noreferrer" className="hover:text-primary transition-colors">Telegram Support</a></li>
               <li><a href="mailto:tradebotxsuppo@gmail.com" className="hover:text-primary transition-colors">Email Support</a></li>
               <li><Link to="/docs" className="hover:text-primary transition-colors">Documentation</Link></li>
               <li><ScrollLink to="/#faq" className="hover:text-primary transition-colors">FAQ</ScrollLink></li>

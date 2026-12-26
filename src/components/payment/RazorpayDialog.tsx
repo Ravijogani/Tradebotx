@@ -31,6 +31,7 @@ interface RazorpayOptions {
   description: string;
   order_id: string;
   handler: (response: RazorpayPaymentResponse) => void;
+  modal?: { ondismiss?: () => void };
   prefill: { email?: string };
   theme: { color: string };
 }
@@ -47,6 +48,7 @@ declare global {
 
 export const RazorpayDialog = ({ open, onOpenChange, planId, planName, amount, userId }: RazorpayDialogProps) => {
   const [loading, setLoading] = useState(false);
+  const [checkoutOpen, setCheckoutOpen] = useState(false);
   const { toast } = useToast();
 
   const handlePayment = async () => {
@@ -73,7 +75,12 @@ export const RazorpayDialog = ({ open, onOpenChange, planId, planName, amount, u
         name: 'TradeBotX',
         description: `${planName} Plan Subscription`,
         order_id: orderData.id,
+        modal: {
+          ondismiss: () => setCheckoutOpen(false),
+        },
         handler: async function (response: RazorpayPaymentResponse) {
+          setLoading(true);
+          setCheckoutOpen(false);
           try {
             // Verify payment on backend
             const { error: verifyError } = await supabase.functions.invoke('verify-razorpay-payment', {
@@ -102,6 +109,8 @@ export const RazorpayDialog = ({ open, onOpenChange, planId, planName, amount, u
               description: message,
               variant: "destructive",
             });
+          } finally {
+            setLoading(false);
           }
         },
         prefill: {
@@ -112,8 +121,12 @@ export const RazorpayDialog = ({ open, onOpenChange, planId, planName, amount, u
         },
       };
 
+      if (typeof window.Razorpay !== "function") {
+        throw new Error("Razorpay Checkout could not be loaded. Please refresh and try again.");
+      }
       const razorpay = new window.Razorpay(options);
       razorpay.open();
+      setCheckoutOpen(true);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       toast({
@@ -148,7 +161,7 @@ export const RazorpayDialog = ({ open, onOpenChange, planId, planName, amount, u
             </div>
           </div>
 
-          <Button onClick={handlePayment} className="w-full" disabled={loading}>
+          <Button onClick={handlePayment} className="w-full" disabled={loading || checkoutOpen}>
             {loading ? (
               <>
                 <Loader2 className="mr-2 h-4 w-4 animate-spin" />

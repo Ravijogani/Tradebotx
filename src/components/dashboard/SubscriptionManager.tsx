@@ -8,6 +8,7 @@ import { Badge } from "@/components/ui/badge";
 import { Loader2, Crown, Zap, TrendingUp, Check, ArrowRight } from "lucide-react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import type { Tables } from "@/integrations/supabase/types";
+import { RazorpayDialog } from "@/components/payment/RazorpayDialog";
 
 type SubscriptionWithPlan = Tables<"user_subscriptions"> & {
   plans?: Tables<"plans"> | null;
@@ -17,6 +18,8 @@ export const SubscriptionManager = () => {
   const [loading, setLoading] = useState(true);
   const [currentPlan, setCurrentPlan] = useState<SubscriptionWithPlan | null>(null);
   const [allPlans, setAllPlans] = useState<Tables<"plans">[]>([]);
+  const [userId, setUserId] = useState<string | null>(null);
+  const [selectedPlan, setSelectedPlan] = useState<Tables<"plans"> | null>(null);
   const { toast } = useToast();
   const navigate = useNavigate();
 
@@ -29,6 +32,7 @@ export const SubscriptionManager = () => {
       setLoading(true);
       const { data: { user } } = await supabase.auth.getUser();
       if (!user) return;
+      setUserId(user.id);
 
       // Load current subscription
       const { data: subscription, error: subError } = await supabase
@@ -61,8 +65,12 @@ export const SubscriptionManager = () => {
     }
   };
 
-  const handleUpgrade = (planId: string) => {
-    navigate(`/pricing?plan=${planId}`);
+  const handleUpgrade = (plan: Tables<"plans">) => {
+    if (!userId) {
+      navigate("/auth/login");
+      return;
+    }
+    setSelectedPlan(plan);
   };
 
   const getPlanIcon = (planType: string) => {
@@ -96,7 +104,17 @@ export const SubscriptionManager = () => {
   };
 
   const canUpgrade = (planPrice: number) => {
-    return planPrice > (currentPlan?.plans?.price || 0);
+    const currentPrice = currentPlan?.plans?.price || 0;
+    const now = Date.now();
+    const expired = !!currentPlan && (
+      !["active", "trial"].includes(currentPlan.status) ||
+      (!!currentPlan.subscription_ends_at && new Date(currentPlan.subscription_ends_at).getTime() <= now) ||
+      (currentPlan.status === "trial" &&
+        (!currentPlan.trial_ends_at || new Date(currentPlan.trial_ends_at).getTime() <= now))
+    );
+    // An expired subscription must be able to renew the same tier; active
+    // users can only move to a more expensive plan from this screen.
+    return planPrice > currentPrice || (expired && planPrice > 0);
   };
 
   if (loading) {
@@ -203,7 +221,7 @@ export const SubscriptionManager = () => {
                   </Button>
                 ) : canUpgrade(plan.price) ? (
                   <Button
-                    onClick={() => handleUpgrade(plan.id)}
+                    onClick={() => handleUpgrade(plan)}
                     className="w-full gap-2"
                   >
                     Upgrade Now
@@ -219,6 +237,18 @@ export const SubscriptionManager = () => {
           ))}
         </div>
       </div>
+      {selectedPlan && userId && (
+        <RazorpayDialog
+          open={!!selectedPlan}
+          onOpenChange={(open) => {
+            if (!open) setSelectedPlan(null);
+          }}
+          planId={selectedPlan.id}
+          planName={selectedPlan.name}
+          amount={Number(selectedPlan.price)}
+          userId={userId}
+        />
+      )}
     </div>
   );
 };

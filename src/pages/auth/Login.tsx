@@ -11,14 +11,13 @@ import { OTPVerification } from "@/components/auth/OTPVerification";
 import logo from "@/assets/tradebotx-logo.png";
 import logoWhite from "@/assets/tradebotx-logo-white.png";
 import { useTheme } from "@/components/theme-provider";
-import { Checkbox } from "@/components/ui/checkbox";
 
 const Login = () => {
   const [loading, setLoading] = useState(false);
   const [showOTPVerification, setShowOTPVerification] = useState(false);
+  const [otpType, setOtpType] = useState<"login" | "signup">("login");
   const [showForgotPassword, setShowForgotPassword] = useState(false);
   const [userEmail, setUserEmail] = useState("");
-  const [rememberMe, setRememberMe] = useState(false);
   const [formData, setFormData] = useState({
     email: "",
     password: "",
@@ -50,10 +49,44 @@ const Login = () => {
         password: formData.password,
       });
 
-      if (error) throw error;
+      if (error) {
+        const authError = error as { code?: string };
+        if (authError.code === "email_not_confirmed") {
+          // A signup can exist without confirmed email if the original OTP
+          // delivery failed. Let the owner resend the signup-verification
+          // code from Login rather than trapping the account in a dead end.
+          const { error: resendError } = await supabase.functions.invoke("send-otp", {
+            body: { email: formData.email, otpType: "signup" },
+          });
+          if (resendError) throw new Error("Email is not verified and a new verification code could not be sent. Please try again shortly.");
+          setUserEmail(formData.email);
+          setOtpType("signup");
+          setShowOTPVerification(true);
+          toast({
+            title: "Verify your email",
+            description: "We sent a new signup verification code to your email.",
+          });
+          return;
+        }
+        throw error;
+      }
 
       if (data.user) {
-        // Send OTP for additional verification
+        // Password verification must never leave an authenticated session
+        // behind while the second factor is pending. Clear the local session
+        // BEFORE sending the OTP, so an SMTP/rate-limit failure cannot bypass
+        // the OTP gate and leave the user signed in.
+        const { error: signOutError } = await supabase.auth.signOut({ scope: 'local' });
+        const { data: sessionCheck, error: sessionCheckError } = await supabase.auth.getSession();
+        if (sessionCheckError || sessionCheck.session) {
+          throw new Error('Could not clear the temporary login session. Please retry before continuing.');
+        }
+        if (signOutError) {
+          console.warn('Temporary login session was cleared locally, but remote sign-out reported:', signOutError);
+        }
+
+        // Only after confirming there is no local authenticated session do we
+        // issue the second-factor code.
         const { error: otpError } = await supabase.functions.invoke('send-otp', {
           body: {
             email: formData.email,
@@ -63,13 +96,11 @@ const Login = () => {
 
         if (otpError) {
           console.error('OTP sending error:', otpError);
-          throw new Error('Failed to send verification code');
+          throw new Error('Failed to send verification code. Please try signing in again.');
         }
 
-        // Sign out temporarily until OTP is verified
-        await supabase.auth.signOut();
-
         setUserEmail(formData.email);
+        setOtpType("login");
         setShowOTPVerification(true);
 
         toast({
@@ -161,7 +192,7 @@ const Login = () => {
           }
         }}
         email={userEmail}
-        otpType="login"
+        otpType={otpType}
         onVerified={handleOTPVerified}
       />
     );
@@ -271,20 +302,6 @@ const Login = () => {
                 onChange={(e) => setFormData({ ...formData, password: e.target.value })}
                 required
               />
-            </div>
-
-            <div className="flex items-center space-x-2">
-              <Checkbox
-                id="remember"
-                checked={rememberMe}
-                onCheckedChange={(checked) => setRememberMe(checked as boolean)}
-              />
-              <label
-                htmlFor="remember"
-                className="text-sm font-medium leading-none peer-disabled:cursor-not-allowed peer-disabled:opacity-70"
-              >
-                Remember me
-              </label>
             </div>
 
             <Button type="submit" className="w-full bg-gradient-hero shadow-glow" disabled={loading}>

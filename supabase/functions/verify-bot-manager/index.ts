@@ -37,10 +37,25 @@ serve(async (req) => {
       );
     }
 
+    // The shared secret is a credential: never send it to a plaintext
+    // endpoint or a URL containing embedded credentials/query/fragment data.
+    const parsedManagerUrl = new URL(botManagerUrl);
+    if (
+      parsedManagerUrl.protocol !== 'https:' ||
+      parsedManagerUrl.username ||
+      parsedManagerUrl.password ||
+      parsedManagerUrl.search ||
+      parsedManagerUrl.hash
+    ) {
+      throw new Error('Bot-manager URL must be HTTPS and must not contain embedded credentials, query strings or fragments.');
+    }
+    parsedManagerUrl.pathname = `${parsedManagerUrl.pathname.replace(/\/+$/, '')}/health`;
+    const healthEndpoint = parsedManagerUrl.toString();
+
     // Test health endpoint
-    console.log(`Testing bot manager at: ${botManagerUrl}/health`);
-    
-    const healthResponse = await fetch(`${botManagerUrl}/health`, {
+    console.log(`Testing bot manager HTTPS at: ${healthEndpoint}`);
+
+    const healthResponse = await fetch(healthEndpoint, {
       method: 'GET',
       headers: {
         'Authorization': `Bearer ${botManagerSecret}`,

@@ -99,6 +99,7 @@ import session_opens
 import midnight_sd
 import decision_journal as dj
 import risk_limits
+from execution_reconciliation import (ExecutionStatus, classify_market_order_result, reconcile_market_order_position, reconcile_pending_order_activation, read_execution_latch, write_execution_latch, reconcile_close_order_result, reconcile_position_protection, serialized_account_execution)
 import structure_tools as st
 from datetime import datetime, timezone, timedelta
 from typing import Dict, List, Optional, Tuple, Any
@@ -392,6 +393,11 @@ class CapitalController:
 
         risk = (self.base_risk * edge_mult * sess_agg * dd_adj * vol_scale *
                 exposure_mult * sym_perf_mult * pattern_mult * mi_vol_target_mult)
+        # A zero drawdown multiplier is a hard stop, not a tiny position.
+        # Applying the normal 0.25% minimum after dd_adj=0 silently re-enabled
+        # entries at the controller's 8% drawdown stop.
+        if dd_adj <= 0.0:
+            return 0.0
         return max(0.25, min(1.5, risk))  # Hard cap at 1.5% for scalping
 
     def allow_stacking(self, edge_score: float, regime: str, lifecycle: str) -> bool:
@@ -417,77 +423,17 @@ class CapitalController:
 
 def portfolio_risk_gates_allow(symbol: str, this_trade_risk_pct: float,
                                direction: str = None) -> Tuple[bool, str]:
-    """
-    Portfolio-level risk gates the shared setup pipeline already enforces for
-    Shaakuni SSM / EMA Scalp Cross -- SymbolCorrelationTracker exposure
-    limiting, the MAX_CONCURRENT_TRADES stacking limit, and the 25%
-    total-portfolio-risk cap -- extracted here so execute_aox_layer() and
-    place_swappy_pending_order() can apply the exact same checks instead of
-    bypassing all three entirely. Same architectural gap as the ban/unban fix
-    and the CapitalController-sizing fix (both already closed for these two
-    strategies) -- this closes the last piece of the "smart pipeline vs
-    self-executing strategies" split.
-
-    Deliberately conservative where the shared pipeline has an escape hatch:
-    the pipeline's MAX_CONCURRENT_TRADES check can be overridden by
-    cap_ctrl.allow_stacking(), but that needs an EdgeEngine regime/lifecycle
-    read that neither AOX nor Swappy compute today -- rather than fake a
-    regime value to unlock stacking, this blocks outright at the limit until
-    that's wired in too.
-    """
+    """Apply the shared broker-derived account-wide risk gate."""
     corr_allowed, corr_reason = correlation_tracker.should_allow_trade(symbol)
     if not corr_allowed:
         return False, f"correlation ({corr_reason})"
-
-    # --- CURRENCY CONCENTRATION ---
-    # The group tracker above buckets by instrument family, which cannot see
-    # the concentration that matters most across 13 symbols: long EURUSD +
-    # long GBPUSD + long AUDUSD sits in THREE different groups (EUR_MAJOR,
-    # GBP_MAJOR, AUD_MAJOR) and passes every one of them, while being a single
-    # short-USD trade at triple size. Netting per currency catches that, and
-    # unlike a blunt "max N USD positions" rule it still permits a real hedge
-    # such as long EURUSD + long USDCHF, where USD nets to flat.
-    #
-    # direction is optional so existing callers keep working; skipped when not
-    # supplied rather than guessed, since the wrong direction would net
-    # exposure backwards and block the opposite of what it should.
-    #
-    # Open positions come from MT5, NOT from state.open_positions: that dict
-    # is shaped {ticket: {'params': {...}}} with the symbol nested inside
-    # params and no direction recorded anywhere, so reading it here would
-    # silently produce empty symbols and a gate that never fires. MT5 is also
-    # the truthful source after a restart, when state has been rebuilt.
-    # Filtered by MAGIC_NUMBER so another strategy's positions on the same
-    # account are not counted against this bot.
-    if direction:
-        try:
-            _live = mt5.positions_get() or []
-            _mine = [
-                {'symbol': p.symbol,
-                 'direction': 'BUY' if p.type == mt5.POSITION_TYPE_BUY else 'SELL'}
-                for p in _live if getattr(p, 'magic', None) == MAGIC_NUMBER
-            ]
-            _cur_ok, _cur_why = risk_limits.check_currency_exposure(symbol, direction, _mine)
-            if not _cur_ok:
-                return False, f"currency exposure ({_cur_why})"
-        except Exception as e:
-            # Fail OPEN, as everywhere else in this file: a broker read error
-            # must not silently halt trading. The concurrent-trade and
-            # portfolio-risk caps below still apply.
-            logger.debug(f"[GATE] currency exposure check skipped for {symbol}: {e}")
-
-    open_count = len(state.open_positions) if hasattr(state, 'open_positions') else 0
-    if open_count >= config.MAX_CONCURRENT_TRADES:
-        return False, f"MAX_CONCURRENT_TRADES ({open_count}/{config.MAX_CONCURRENT_TRADES})"
-
-    # Same heuristic the shared pipeline uses: assume each already-open
-    # position is roughly BASE_RISK_PERCENT (now a correct 1.0%, not the old
-    # 10.0% bug) and add this trade's own real sized risk on top.
-    total_risk_pct = open_count * config.BASE_RISK_PERCENT + this_trade_risk_pct
-    if total_risk_pct > 25.0:
-        return False, f"portfolio risk cap ({total_risk_pct:.1f}% > 25%)"
-
-    return True, ""
+    if not direction:
+        return False, "trade direction unavailable; refusing to infer account exposure"
+    return risk_limits.check_account_exposure(
+        mt5, symbol, direction, this_trade_risk_pct,
+        config.MAX_CONCURRENT_TRADES,
+        risk_limits.PLATFORM_MAX_DAILY_LOSS_PERCENT,
+    )
 
 
 class MidTradeContext:
@@ -1640,40 +1586,97 @@ class SupabaseTradeDB:
             logger.info(" History is up to date")
 
     def restore_state_from_db(self, open_positions_dict: Dict):
-        """Stateless Restoration: Pulls management flags from Supabase metadata"""
-        logger.info(" [DB] Restore state (Retrying if needed)...")
+        """Restore DB metadata only after exact broker position confirmation."""
+        logger.info(" [DB] Restore state (broker-authoritative reconciliation)...")
+        snapshot = read_strategy_exposure_snapshot(mt5, MAGIC_NUMBER)
+        recovery_halt = False
+        if not snapshot.ok:
+            recovery_halt = True
+            reason = snapshot.reason
+            logger.critical(f"[RECOVERY HALT] {reason}; DB state will not be trusted")
+        elif snapshot.pending_orders:
+            recovery_halt = True
+            reason = f"{len(snapshot.pending_orders)} strategy-owned pending order(s) require startup reconciliation"
+            logger.critical(f"[RECOVERY HALT] {reason}; new entries disabled")
+        else:
+            reason = ""
+
+        live_by_ticket = {int(pos.ticket): pos for pos in snapshot.positions} if snapshot.positions_available else {}
+        if snapshot.positions_available:
+            for live in snapshot.positions:
+                if not live.sl or float(live.sl) <= 0:
+                    recovery_halt = True
+                    reason = f"strategy position {live.ticket} ({live.symbol}) has no broker-side stop loss"
+                    logger.critical(f"[RECOVERY HALT] {reason}")
+
         data = []
         def fetch():
             nonlocal data
-            res = supabase.table('trades').select('*').eq('user_id', USER_ID).eq('status', 'open').execute()
+            res = (supabase.table('trades').select('*')
+                   .eq('user_id', USER_ID)
+                   .eq('strategy_id', STRATEGY_ID)
+                   .eq('status', 'open').execute())
             data = res.data if res.data else []
-        
-        if self._retry_operation("Restore State", fetch):
+
+        db_loaded = self._retry_operation("Restore State", fetch)
+        if not db_loaded:
+            recovery_halt = True
+            reason = "open-trade metadata could not be loaded from Supabase"
+            logger.critical(f"[RECOVERY HALT] {reason}")
+
+        if db_loaded and snapshot.positions_available:
             for db_trade in data:
-                ticket = int(db_trade.get('ticket'))
-                meta = db_trade.get('metadata', {})
-                
+                try:
+                    ticket = int(db_trade.get('ticket'))
+                except (TypeError, ValueError):
+                    recovery_halt = True
+                    reason = "open-trade database row has an invalid position ticket"
+                    continue
+                live = live_by_ticket.get(ticket)
+                if live is None:
+                    recovery_halt = True
+                    reason = f"database open trade {ticket} is absent from broker live positions"
+                    logger.critical(f"[RECOVERY HALT] {reason}")
+                    continue
+                db_symbol = db_trade.get('symbol')
+                if db_symbol and db_symbol != live.symbol:
+                    recovery_halt = True
+                    reason = f"database/broker symbol mismatch for position {ticket}"
+                    logger.critical(f"[RECOVERY HALT] {reason}")
+                    continue
+                db_side = str(db_trade.get('trade_type') or "").upper()
+                live_side = "BUY" if live.type == mt5.POSITION_TYPE_BUY else "SELL"
+                if db_side in ("BUY", "SELL") and db_side != live_side:
+                    recovery_halt = True
+                    reason = f"database/broker side mismatch for position {ticket}"
+                    logger.critical(f"[RECOVERY HALT] {reason}")
+                    continue
+
+                meta = db_trade.get('metadata', {}) or {}
                 params = {
                     'atr': meta.get('atr', 0.0010),
-                    'tp1': meta.get('take_profit', 0.0),
-                    'sl': meta.get('stop_loss', 0.0),
-                    'entry_price': float(db_trade.get('entry_price', 0)),
-                    'regime': meta.get('market_regime', 'TRENDING')
+                    'tp1': float(live.tp or meta.get('take_profit', 0.0) or 0.0),
+                    'sl': float(live.sl or 0.0),
+                    'initial_sl': float(meta.get('initial_sl', meta.get('stop_loss', live.sl or 0.0)) or 0.0),
+                    'entry_price': float(live.price_open),
+                    'regime': meta.get('market_regime', 'TRENDING'),
                 }
-                
                 open_positions_dict[ticket] = {'params': params}
-                
-                # RESTORE MANAGEMENT FLAGS
                 if meta.get('be_moved'):
                     state.be_moved.add(ticket)
-                
                 if meta.get('partial_tp_executed'):
                     state.partial_closed.add(ticket)
-                
                 if meta.get('trailing_active'):
                     state.trailing_active.add(ticket)
+                logger.info(f" [RESTORED] Broker-confirmed ticket #{ticket} | BE: {meta.get('be_moved')} | Partial: {meta.get('partial_tp_executed')}")
 
-                logger.info(f" [RESTORED] Ticket #{ticket} | BE: {meta.get('be_moved')} | Partial: {meta.get('partial_tp_executed')}")
+        if recovery_halt:
+            state.execution_uncertain = True
+            if not write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER,
+                                         "STARTUP_RECOVERY", reason or "startup recovery unresolved"):
+                raise SystemExit("Hybrid startup recovery latch persistence failed")
+        else:
+            logger.info(f"[RECOVERY] Broker confirms {len(live_by_ticket)} strategy-owned live position(s)")
 
         # RESTORE ACTIVE SYMBOL BANS from bot_commands table
         # Any symbol banned for 24h before a restart stays banned until its expiry.
@@ -3280,6 +3283,12 @@ def initialize_mt5() -> bool:
             logger.error(f"MT5 initialization failed: {mt5.last_error()}")
             return False
         account_info = mt5.account_info()
+        demo_ok, demo_reason = risk_limits.validate_demo_account(account_info)
+        if not demo_ok:
+            logger.critical(f"[DEMO SAFETY] {demo_reason}; refusing to start trading.")
+            mt5.shutdown()
+            return False
+        logger.info(f"[DEMO SAFETY] {demo_reason}")
         if account_info:
             logger.info(f"MT5 Connected | Account: {account_info.login} | Balance: ${account_info.balance:.2f}")
             
@@ -6420,91 +6429,251 @@ def get_structural_sl_tp(symbol: str, direction: str, df_m5, df_m15, df_h1,
         return {}
 
 
+@serialized_account_execution
 def modify_position(ticket: int, sl: float, tp: float, max_retries: int = 3) -> bool:
-    """
-    Modify SL/TP with retry logic.
-
-    "No changes" is treated as SUCCESS, not failure. MT5 returns
-    TRADE_RETCODE_NO_CHANGES when the requested SL/TP already equal the
-    current ones -- the position is exactly where the caller wants it, which
-    is the desired end state. Retrying cannot change that.
-
-    Before this, such a request logged three WARNINGs and slept 0.5s between
-    each, so every management cycle for that position burned 1.5 seconds and
-    filled the log with failures that were not failures. Worse, it buried the
-    real ones: a genuine rejection (invalid stops, market closed, position
-    gone) looked identical to a no-op.
-    """
-    _NO_CHANGES = getattr(mt5, 'TRADE_RETCODE_NO_CHANGES', 10025)
-    for i in range(max_retries):
+    """Modify SL/TP only after the exact broker position confirms the requested state."""
+    for attempt in range(max(1, int(max_retries))):
         try:
+            positions = mt5.positions_get(ticket=ticket)
+            if positions is None or len(positions) != 1:
+                reason = "live position unavailable or ambiguous before SL/TP modification"
+                state.execution_uncertain = True
+                if not write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER,
+                                             "PROTECTION", reason):
+                    raise SystemExit("Hybrid protection preflight latch persistence failed")
+                logger.critical(f"[PROTECTION HALT] #{ticket}: {reason}; new entries halted")
+                return False
+            live = positions[0]
+            if getattr(live, "magic", None) != MAGIC_NUMBER:
+                logger.error(f"[PROTECTION] Refusing modification of position {ticket} owned by another strategy")
+                return False
+            try:
+                desired_sl, desired_tp = float(sl), float(tp)
+                previous_sl, previous_tp = float(live.sl or 0.0), float(live.tp or 0.0)
+            except (TypeError, ValueError, OverflowError):
+                logger.error(f"[PROTECTION] Invalid SL/TP values for position {ticket}")
+                return False
+            if (not math.isfinite(desired_sl) or not math.isfinite(desired_tp)
+                    or desired_sl < 0 or desired_tp < 0):
+                logger.error(f"[PROTECTION] Non-finite or negative SL/TP for position {ticket}")
+                return False
+
             request = {
-                "action": mt5.TRADE_ACTION_SLTP,
-                "position": ticket,
-                "sl": sl,
-                "tp": tp
+                "action": mt5.TRADE_ACTION_SLTP, "position": ticket,
+                "symbol": live.symbol, "sl": desired_sl, "tp": desired_tp,
             }
             result = mt5.order_send(request)
-            if result and result.retcode == mt5.TRADE_RETCODE_DONE:
+            outcome = reconcile_position_protection(
+                mt5, result, int(ticket), live.symbol, MAGIC_NUMBER,
+                desired_sl, desired_tp, previous_sl, previous_tp,
+            )
+            if outcome.status == ExecutionStatus.FILLED:
                 return True
-            if result and result.retcode == _NO_CHANGES:
-                logger.debug(f"[MODIFY] {ticket}: already at the requested SL/TP -- nothing to do")
-                return True
+            if outcome.status in (ExecutionStatus.REJECTED, ExecutionStatus.NOT_APPLIED):
+                logger.warning(
+                    f"[PROTECTION] SL/TP update not applied for #{ticket} "
+                    f"(attempt {attempt + 1}/{max_retries}): {outcome.reason}"
+                )
+                if attempt < max_retries - 1:
+                    time.sleep(0.5)
+                    continue
+                return False
 
-            logger.warning(f"Modify failed for {ticket} (Attempt {i+1}/{max_retries}): {result.comment if result else 'Unknown'}")
-            time.sleep(0.5)
-            
+            state.execution_uncertain = True
+            _saved = write_execution_latch(
+                DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, live.symbol,
+                f"hybrid SL/TP protection unresolved: {outcome.reason}",
+            )
+            if not _saved:
+                raise SystemExit("Hybrid protection uncertainty latch persistence failed")
+            logger.critical(f"[PROTECTION HALT] #{ticket}: {outcome.reason}; new entries halted")
+            return False
+        except SystemExit:
+            raise
         except Exception as e:
             logger.error(f"Error modifying position {ticket}: {e}")
-    
+            return False
+
     return False
 
+@serialized_account_execution
 def close_partial_position(ticket: int, volume: float, max_retries: int = 3) -> bool:
-    """Close partial volume with retry logic"""
-    for attempt in range(max_retries):
+    """Close partial volume only after exact deal and remaining-volume verification."""
+    for attempt in range(max(1, int(max_retries))):
         try:
-            pos = mt5.positions_get(ticket=ticket)
-            if not pos: 
-                logger.warning(f"Position {ticket} not found")
+            positions = mt5.positions_get(ticket=ticket)
+            if positions is None or len(positions) != 1:
+                state.execution_uncertain = True
+                _reason = "position snapshot unavailable or ambiguous before partial close"
+                if not write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER,
+                                             "PARTIAL_CLOSE", _reason):
+                    raise SystemExit("Hybrid pre-close uncertainty latch persistence failed")
+                logger.critical(f"[CLOSE HALT] #{ticket}: {_reason}; new entries halted")
                 return False
-            pos = pos[0]
-            
-            # Validate volume
+            pos = positions[0]
+            if getattr(pos, "magic", None) != MAGIC_NUMBER:
+                logger.error(f"[CLOSE] Refusing partial close of position {ticket} owned by another strategy")
+                return False
+
+            try:
+                requested = float(volume)
+                prior_volume = float(pos.volume)
+            except (TypeError, ValueError, OverflowError):
+                logger.error(f"[CLOSE] Invalid partial-close volume for position {ticket}")
+                return False
             spec = get_symbol_specs(pos.symbol)
-            min_lot = spec.get('min_lot', 0.01)
-            
-            if volume < min_lot:
-                logger.warning(f"Partial volume {volume} < min lot {min_lot} for {pos.symbol}")
+            min_lot = float(spec.get('min_lot', 0.01))
+            if (not math.isfinite(requested) or requested < min_lot
+                    or not math.isfinite(prior_volume) or requested > prior_volume + 1e-9):
+                logger.warning(
+                    f"[CLOSE] Invalid partial volume {requested} for {pos.symbol} "
+                    f"(live={prior_volume}, minimum={min_lot})"
+                )
                 return False
-            
+
+            tick = mt5.symbol_info_tick(pos.symbol)
+            if tick is None:
+                logger.warning(f"[CLOSE] No quote for {pos.symbol}; partial close not sent")
+                return False
+            price = tick.bid if pos.type == mt5.POSITION_TYPE_BUY else tick.ask
+            if not math.isfinite(float(price)) or float(price) <= 0:
+                logger.warning(f"[CLOSE] Invalid quote for {pos.symbol}; partial close not sent")
+                return False
+
             request = {
-                "action": mt5.TRADE_ACTION_DEAL,
-                "position": ticket,
-                "symbol": pos.symbol,
-                "volume": volume,
-                "type": mt5.ORDER_TYPE_SELL if pos.type == 0 else mt5.ORDER_TYPE_BUY,
-                "price": mt5.symbol_info_tick(pos.symbol).bid if pos.type == 0 else mt5.symbol_info_tick(pos.symbol).ask,
-                "deviation": 20,
-                "magic": MAGIC_NUMBER,
-                "comment": "Partial_TP",
-                "type_time": mt5.ORDER_TIME_GTC,
+                "action": mt5.TRADE_ACTION_DEAL, "position": ticket,
+                "symbol": pos.symbol, "volume": requested,
+                "type": mt5.ORDER_TYPE_SELL if pos.type == mt5.POSITION_TYPE_BUY else mt5.ORDER_TYPE_BUY,
+                "price": price, "deviation": 20, "magic": MAGIC_NUMBER,
+                "comment": "Partial_TP", "type_time": mt5.ORDER_TIME_GTC,
                 "type_filling": mt5.ORDER_FILLING_IOC,
             }
             result = mt5.order_send(request)
-            
-            if result and result.retcode == mt5.TRADE_RETCODE_DONE:
-                logger.info(f" Partial TP closed: {volume} lots of ticket {ticket}")
+            outcome = reconcile_close_order_result(
+                mt5, result, int(ticket), pos.symbol, MAGIC_NUMBER, requested, prior_volume
+            )
+            if outcome.status == ExecutionStatus.FILLED:
+                logger.info(
+                    f"[PARTIAL CLOSE] Broker confirmed {outcome.filled_volume:.4f} "
+                    f"lots closed on #{ticket}; remaining={outcome.remaining_volume}"
+                )
                 return True
-            else:
-                logger.warning(f"Partial close failed (attempt {attempt+1}/{max_retries}): {result.comment if result else 'Unknown'}")
+            if outcome.status == ExecutionStatus.REJECTED:
+                logger.warning(
+                    f"[PARTIAL CLOSE] Explicit broker rejection on #{ticket}: {outcome.reason}"
+                )
                 if attempt < max_retries - 1:
                     time.sleep(0.5)
-                    
+                    continue
+                return False
+
+            state.execution_uncertain = True
+            _saved = write_execution_latch(
+                DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, pos.symbol,
+                f"hybrid partial close requires operator review; do not retry: {outcome.reason}",
+                outcome.order_ticket, outcome.deal_ticket, outcome.filled_volume,
+            )
+            if not _saved:
+                raise SystemExit("Hybrid partial-close uncertainty latch persistence failed")
+            logger.critical(
+                f"[CLOSE HALT] #{ticket}: {outcome.reason}; remaining={outcome.remaining_volume}; "
+                "new entries halted and partial close will not be retried"
+            )
+            return False
+        except SystemExit:
+            raise
         except Exception as e:
             logger.error(f"Error closing partial position {ticket}: {e}")
-            if attempt < max_retries - 1:
-                time.sleep(0.5)
-    
+            return False
+
+    return False
+
+
+@serialized_account_execution
+def close_position_safely(position, comment: str) -> bool:
+    """Close a strategy position only after exact broker deal reconciliation."""
+    ticket = int(position.ticket)
+    symbol = str(position.symbol)
+    try:
+        live_positions = mt5.positions_get(ticket=ticket)
+    except Exception as exc:
+        live_positions = None
+        reason = f"pre-close broker lookup failed ({type(exc).__name__})"
+    else:
+        reason = "pre-close broker lookup returned None"
+    if live_positions is None:
+        state.execution_uncertain = True
+        if not write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER,
+                                     symbol, reason):
+            raise SystemExit("Hybrid close preflight latch persistence failed")
+        logger.critical(f"[CLOSE HALT] #{ticket}: {reason}; new entries halted")
+        return False
+    if len(live_positions) == 0:
+        logger.info(f"[CLOSE] #{ticket} is already absent at broker; close history sync will reconcile it")
+        return False
+    if len(live_positions) != 1:
+        reason = f"pre-close lookup returned {len(live_positions)} positions for ticket {ticket}"
+        state.execution_uncertain = True
+        if not write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, symbol, reason):
+            raise SystemExit("Hybrid close ambiguity latch persistence failed")
+        logger.critical(f"[CLOSE HALT] {reason}; new entries halted")
+        return False
+
+    live = live_positions[0]
+    if getattr(live, "magic", None) != MAGIC_NUMBER or live.symbol != symbol:
+        logger.error(f"[CLOSE] Refusing position {ticket}: broker identity no longer matches this strategy")
+        return False
+    try:
+        prior_volume = float(live.volume)
+    except (TypeError, ValueError, OverflowError):
+        prior_volume = 0.0
+    if not math.isfinite(prior_volume) or prior_volume <= 0:
+        reason = f"invalid live volume for close position {ticket}"
+        state.execution_uncertain = True
+        if not write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, symbol, reason):
+            raise SystemExit("Hybrid close volume latch persistence failed")
+        return False
+
+    tick = mt5.symbol_info_tick(symbol)
+    if tick is None:
+        logger.warning(f"[CLOSE] No quote for {symbol}; close not submitted")
+        return False
+    price = tick.bid if live.type == mt5.POSITION_TYPE_BUY else tick.ask
+    if not math.isfinite(float(price)) or float(price) <= 0:
+        logger.warning(f"[CLOSE] Invalid quote for {symbol}; close not submitted")
+        return False
+
+    request = {
+        "action": mt5.TRADE_ACTION_DEAL, "position": ticket, "symbol": symbol,
+        "volume": prior_volume,
+        "type": mt5.ORDER_TYPE_SELL if live.type == mt5.POSITION_TYPE_BUY else mt5.ORDER_TYPE_BUY,
+        "price": price, "deviation": 20, "magic": MAGIC_NUMBER,
+        "comment": str(comment)[:31], "type_time": mt5.ORDER_TIME_GTC,
+        "type_filling": mt5.ORDER_FILLING_IOC,
+    }
+    result = mt5.order_send(request)
+    outcome = reconcile_close_order_result(
+        mt5, result, ticket, symbol, MAGIC_NUMBER, prior_volume, prior_volume
+    )
+    if outcome.status == ExecutionStatus.REJECTED:
+        logger.error(f"[CLOSE] Broker rejected {symbol} #{ticket}: {outcome.reason}")
+        return False
+    if outcome.status == ExecutionStatus.FILLED:
+        logger.info(f"[CLOSE] Broker-confirmed {comment} close: {symbol} #{ticket}")
+        return True
+
+    state.execution_uncertain = True
+    _saved = write_execution_latch(
+        DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, symbol,
+        f"hybrid {comment} close unresolved; do not retry: {outcome.reason}",
+        outcome.order_ticket, outcome.deal_ticket, outcome.filled_volume,
+    )
+    if not _saved:
+        raise SystemExit("Hybrid close uncertainty latch persistence failed")
+    logger.critical(
+        f"[CLOSE HALT] {symbol} #{ticket}: {outcome.reason}; "
+        f"remaining={outcome.remaining_volume}; new entries halted"
+    )
     return False
 
 def get_trend_confirmation(symbol, timeframe=mt5.TIMEFRAME_M15):
@@ -6603,17 +6772,7 @@ def manage_all_positions():
                         f"({_spread_now/_normal_max:.0f}x normal). "
                         f"Closing to prevent SL spike hit."
                     )
-                    _tick2 = mt5.symbol_info_tick(_pos.symbol)
-                    if _tick2:
-                        mt5.order_send({
-                            "action": mt5.TRADE_ACTION_DEAL, "position": _pos.ticket,
-                            "symbol": _pos.symbol, "volume": _pos.volume,
-                            "type": mt5.ORDER_TYPE_SELL if _pos.type == 0 else mt5.ORDER_TYPE_BUY,
-                            "price": _tick2.bid if _pos.type == 0 else _tick2.ask,
-                            "deviation": 50, "magic": MAGIC_NUMBER,
-                            "comment": "SpikeGuard_Exit",
-                            "type_time": mt5.ORDER_TIME_GTC, "type_filling": mt5.ORDER_FILLING_IOC
-                        })
+                    close_position_safely(_pos, "SpikeGuard_Exit")
             except Exception as _spe:
                 logger.debug(f"[SPIKE GUARD] Error checking {_pos.symbol}: {_spe}")
 
@@ -6629,6 +6788,24 @@ def manage_all_positions():
             if not state.open_positions.get(ticket):
                 state.open_positions[ticket] = {'params': {}}
             params = state.open_positions[ticket]['params']
+
+            # A broker position without an SL is not safely protected. Do not
+            # invent an R-distance or run trailing logic from a placeholder.
+            if not sl or float(sl) <= 0:
+                state.execution_uncertain = True
+                _missing = getattr(state, '_missing_sl_tickets', set())
+                if ticket not in _missing:
+                    _missing.add(ticket)
+                    state._missing_sl_tickets = _missing
+                    if not write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER,
+                                                 symbol, f"hybrid position {ticket} has no broker-side stop loss"):
+                        raise SystemExit("Hybrid missing-stop latch persistence failed")
+                    logger.critical(f"[RECOVERY HALT] Position {ticket} has no broker-side stop loss; manual review required")
+                    send_telegram_notification(
+                        f"⚠️ <b>Position protection needs review</b>\n{symbol} #{ticket} has no broker-side stop loss. "
+                        "New entries are halted; set/verify protection manually."
+                    )
+                continue
 
             # === UPDATE RUNNING P&L IN DASHBOARD (throttled to 5s/ticket) ===
             try:
@@ -6816,17 +6993,7 @@ def manage_all_positions():
             if exit_decision != "HOLD":
                 if exit_decision == "EXIT":
                     logger.info(f" [EXIT ENGINE] Hard Exit {symbol} #{ticket} (score={edge_score:.1f}, held {duration_mins:.1f}m)")
-                    tick_now = mt5.symbol_info_tick(symbol)
-                    if tick_now:
-                        mt5.order_send({
-                            "action": mt5.TRADE_ACTION_DEAL, "position": ticket,
-                            "symbol": symbol, "volume": current_volume,
-                            "type": mt5.ORDER_TYPE_SELL if pos.type == 0 else mt5.ORDER_TYPE_BUY,
-                            "price": tick_now.bid if pos.type == 0 else tick_now.ask,
-                            "deviation": 20, "magic": MAGIC_NUMBER,
-                            "comment": f"ExitEng_Exit",
-                            "type_time": mt5.ORDER_TIME_GTC, "type_filling": mt5.ORDER_FILLING_IOC
-                        })
+                    close_position_safely(pos, "ExitEng_Exit")
                 elif exit_decision in ("PARTIAL", "SCALE_OUT") and config.ENABLE_PARTIAL_TP:
                     # DEAD-CONFIG FIX: ENABLE_PARTIAL_TP previously gated nothing --
                     # this action fired regardless of the flag. Also now uses the
@@ -6904,17 +7071,7 @@ def manage_all_positions():
 
             elif decision == "EXIT":
                 logger.info(f" [DECISION V2] Emergency Exit {symbol} #{ticket}")
-                tick_now2 = mt5.symbol_info_tick(symbol)
-                if tick_now2:
-                    mt5.order_send({
-                        "action": mt5.TRADE_ACTION_DEAL, "position": ticket,
-                        "symbol": symbol, "volume": current_volume,
-                        "type": mt5.ORDER_TYPE_SELL if pos.type == 0 else mt5.ORDER_TYPE_BUY,
-                        "price": tick_now2.bid if pos.type == 0 else tick_now2.ask,
-                        "deviation": 20, "magic": MAGIC_NUMBER,
-                        "comment": "DecEngV2_Exit",
-                        "type_time": mt5.ORDER_TIME_GTC, "type_filling": mt5.ORDER_FILLING_IOC
-                    })
+                close_position_safely(pos, "DecEngV2_Exit")
                 continue
 
             elif decision == "TIGHTEN":
@@ -7251,12 +7408,13 @@ def manage_all_positions():
                             f"R achieved: {_be_plan['r']:.1f}R"
                         )
                     else:
-                        logger.debug(f"[TRAIL STAGE1] {symbol} #{ticket}: modify failed, marking done")
-                        state.be_moved.add(ticket)
-                        try:
-                            trade_db.update_metadata(ticket, {'be_moved': True})
-                        except Exception:
-                            pass
+                        # Do not latch a failed broker modification as complete.
+                        # The position remains exposed until MT5 confirms the SL
+                        # change; retry on the next management cycle.
+                        logger.warning(
+                            f"[TRAIL STAGE1] {symbol} #{ticket}: breakeven SL "
+                            "modification failed; will retry on the next cycle"
+                        )
                 elif (r_multiple >= config.BREAKEVEN_TRIGGER_RR and
                       ((is_buy and round(sl, _dig_m) >= round(entry_price, _dig_m)) or
                        ((not is_buy) and 0 < round(sl, _dig_m) <= round(entry_price, _dig_m)))):
@@ -7360,16 +7518,90 @@ def update_closed_trades():
         deals = mt5.history_deals_get(from_date, datetime.now(timezone.utc))
         if not deals: return
         
-        for deal in deals:
-            if deal.magic != MAGIC_NUMBER or deal.entry == 0:
+        # Group candidate exit tickets, then confirm each position is truly
+        # absent at the broker before finalizing its trade record. Partial-close
+        # deals can appear while the position is still live; they must not
+        # delete the in-memory state or be mistaken for a completed trade.
+        close_entries = {
+            getattr(mt5, "DEAL_ENTRY_OUT", 1),
+            getattr(mt5, "DEAL_ENTRY_OUT_BY", 3),
+        }
+        # Position IDs are globally unique within an MT5 account. Restrict
+        # candidates to tickets already owned in this worker's state, then
+        # validate the exact position ID and symbol below. Do not require the
+        # closing deal's magic to match: broker/manual closes may be recorded
+        # with a different deal magic even though they close our exact ticket.
+        exit_tickets = set()
+        for item in deals:
+            try:
+                position_id = int(getattr(item, "position_id", 0) or 0)
+            except (TypeError, ValueError, OverflowError):
                 continue
-            
-            ticket = deal.position_id
-            
-            if ticket in state.open_positions:
-                profit = deal.profit
-                pos_data  = state.open_positions[ticket]
-                symbol    = deal.symbol
+            if position_id not in state.open_positions:
+                continue
+            pos_data = state.open_positions.get(position_id) or {}
+            expected_symbol = pos_data.get("symbol") or (pos_data.get("params") or {}).get("symbol")
+            if (getattr(item, "entry", None) in close_entries
+                    and expected_symbol
+                    and getattr(item, "symbol", None) == expected_symbol):
+                exit_tickets.add(position_id)
+
+        for ticket in exit_tickets:
+            try:
+                live_position = mt5.positions_get(ticket=ticket)
+            except Exception as _position_error:
+                logger.warning(
+                    f"[CLOSE SYNC] Position {ticket} lookup failed "
+                    f"({_position_error}); retaining open state"
+                )
+                continue
+            if live_position is None or len(live_position) > 0:
+                # None is an unavailable broker read; a non-empty result means
+                # this was only a partial close and the position remains open.
+                continue
+
+            try:
+                position_deals = mt5.history_deals_get(position=ticket)
+            except Exception as _history_error:
+                logger.warning(
+                    f"[CLOSE SYNC] Deal history for {ticket} unavailable "
+                    f"({_history_error}); retaining open state"
+                )
+                continue
+            if position_deals is None:
+                logger.warning(f"[CLOSE SYNC] Deal history for {ticket} returned None; retaining open state")
+                continue
+            pos_data = state.open_positions.get(ticket) or {}
+            expected_symbol = pos_data.get("symbol") or (pos_data.get("params") or {}).get("symbol")
+            closing_deals = [
+                item for item in position_deals
+                if getattr(item, "position_id", None) == ticket
+                and getattr(item, "entry", None) in close_entries
+                and expected_symbol
+                and getattr(item, "symbol", None) == expected_symbol
+            ]
+            if not closing_deals:
+                logger.warning(f"[CLOSE SYNC] No closing deals found for absent position {ticket}; retaining state")
+                continue
+            deal = max(
+                closing_deals,
+                key=lambda item: (
+                    getattr(item, "time_msc", 0) or 0,
+                    getattr(item, "time", 0) or 0,
+                    getattr(item, "ticket", 0) or 0,
+                ),
+            )
+            try:
+                profit = sum(float(getattr(item, "profit", 0.0) or 0.0) for item in closing_deals)
+            except (TypeError, ValueError, OverflowError):
+                logger.warning(f"[CLOSE SYNC] Invalid realized P&L for position {ticket}; retaining state")
+                continue
+            if not math.isfinite(profit):
+                logger.warning(f"[CLOSE SYNC] Non-finite realized P&L for position {ticket}; retaining state")
+                continue
+            pos_data = state.open_positions.get(ticket)
+            if pos_data is not None:
+                symbol = deal.symbol
                 direction = 'BUY' if deal.type == mt5.ORDER_TYPE_BUY else 'SELL'
 
                 # Smart exit_reason: check ACTUAL close price vs SL/TP levels
@@ -8054,40 +8286,117 @@ def validate_lot_size(symbol: str, lot_size: float) -> float:
         logger.error(f"Error validating lot size: {e}")
         return 0.0
 
+def calculate_verified_order_volume(symbol: str, direction: str, entry_price: float,
+                                   stop_loss: float, risk_money: float,
+                                   account_equity: float) -> Dict[str, Any]:
+    """
+    Recalculate volume from the FINAL entry and FINAL stop immediately before
+    submission. The broker-stop guard can move a structural stop farther away;
+    using the earlier lot after that change would increase actual account risk.
+
+    Returns an explicit zero-volume rejection when contract value, equity,
+    risk budget, or broker volume cannot be verified.
+    """
+    result = {
+        "accepted": False, "lot_size": 0.0, "lot_raw": 0.0,
+        "risk_per_lot": 0.0, "actual_risk_dollars": 0.0,
+        "actual_risk_percent": 0.0, "reason": "uninitialised",
+    }
+    try:
+        entry = float(entry_price)
+        stop = float(stop_loss)
+        budget = float(risk_money)
+        equity = float(account_equity)
+        side = str(direction).strip().upper()
+        if side not in ("BUY", "SELL"):
+            result["reason"] = "direction must be BUY or SELL"
+            return result
+        if (not all(math.isfinite(v) for v in (entry, stop, budget, equity))
+                or entry <= 0 or stop <= 0 or budget <= 0 or equity <= 0
+                or abs(entry - stop) <= 0):
+            result["reason"] = "invalid final prices or risk budget"
+            return result
+        # A BUY stop must be below entry; a SELL stop must be above entry.
+        # A wrong-side stop can otherwise be sized as a positive loss by abs()
+        # and submitted as a structurally invalid or immediately-triggered order.
+        if (side == "BUY" and stop >= entry) or (side == "SELL" and stop <= entry):
+            result["reason"] = f"{side} stop-loss is on the wrong side of entry"
+            return result
+
+        order_type = mt5.ORDER_TYPE_BUY if side == "BUY" else mt5.ORDER_TYPE_SELL
+        risk_per_lot = 0.0
+        try:
+            broker_loss = mt5.order_calc_profit(order_type, symbol, 1.0, entry, stop)
+            if broker_loss is not None and math.isfinite(float(broker_loss)):
+                risk_per_lot = abs(float(broker_loss))
+        except Exception as exc:
+            logger.debug(f"[FINAL SIZE] {symbol}: order_calc_profit unavailable: {exc}")
+
+        if risk_per_lot <= 0:
+            info = mt5.symbol_info(symbol)
+            tick_value = getattr(info, "trade_tick_value", 0) if info else 0
+            tick_size = getattr(info, "trade_tick_size", 0) if info else 0
+            if (tick_value and tick_size and tick_value > 0 and tick_size > 0
+                    and math.isfinite(float(tick_value)) and math.isfinite(float(tick_size))):
+                risk_per_lot = abs(entry - stop) / float(tick_size) * float(tick_value)
+
+        if not math.isfinite(risk_per_lot) or risk_per_lot <= 0:
+            result["reason"] = "broker contract value unavailable for final stop"
+            return result
+
+        lot_raw = budget / risk_per_lot
+        lot_size = validate_lot_size(symbol, lot_raw)
+        if not math.isfinite(float(lot_size)) or lot_size <= 0:
+            result.update({"lot_raw": lot_raw, "risk_per_lot": risk_per_lot,
+                           "reason": "final-stop risk budget is below broker minimum or margin"})
+            return result
+
+        actual_risk = float(lot_size) * risk_per_lot
+        actual_pct = actual_risk / equity * 100.0
+        hard_cap = float(risk_limits.PLATFORM_MAX_RISK_PER_TRADE_PERCENT)
+        if not math.isfinite(actual_pct) or actual_pct > hard_cap + 1e-9:
+            result.update({"lot_raw": lot_raw, "risk_per_lot": risk_per_lot,
+                           "actual_risk_dollars": actual_risk,
+                           "actual_risk_percent": actual_pct,
+                           "reason": f"final-stop risk {actual_pct:.4f}% exceeds platform cap {hard_cap:.4f}%"})
+            return result
+
+        result.update({
+            "accepted": True, "lot_size": float(lot_size), "lot_raw": lot_raw,
+            "risk_per_lot": risk_per_lot, "actual_risk_dollars": actual_risk,
+            "actual_risk_percent": actual_pct, "reason": "verified",
+        })
+        return result
+    except Exception as exc:
+        result["reason"] = f"final-stop sizing error: {exc}"
+        return result
+
+
 def is_spread_safe(symbol: str, target_pips: float) -> bool:
     """
-    NOTE: This function is not currently called -- spread check is done
-    directly in place_ai_trade using raw price units (ask-bid vs abs(entry-sl)).
-    Kept for future use.
+    Legacy spread helper. The primary execution path uses symbol-specific and
+    raw-price spread gates, but this helper must remain safe if reused:
+    missing quotes, invalid target distances and exceptions reject the entry.
     """
     try:
+        target = float(target_pips)
+        if not math.isfinite(target) or target <= 0:
+            logger.warning(f"[SPREAD GATE] {symbol}: invalid target distance; rejecting")
+            return False
         tick = mt5.symbol_info_tick(symbol)
-        if not tick:
-            logger.warning(f"[EXEC] {symbol}: no tick data available")
+        if tick is None:
+            logger.warning(f"[SPREAD GATE] {symbol}: no tick data; rejecting")
             return False
-        
-        spread_points = tick.ask - tick.bid
-        
-        # If the target is 0 (error), default to True to avoid freezing, 
-        # but log a warning.
-        if target_pips <= 0: return True 
-
-        # Calculate the Ratio: Spread / Target
-        # Example: Spread 20, Target 50 = 0.4 (40%)
-        cost_ratio = spread_points / target_pips
-        
-        # Use the Configurable Limit
-        if cost_ratio > config.MAX_SPREAD_RATIO:
-            # OPTIONAL: Only log this every 100th time to stop spamming logs
-            # logger.warning(f"HIGH SPREAD {symbol}: Ratio {cost_ratio:.2f} > {config.MAX_SPREAD_RATIO}")
+        bid, ask = float(tick.bid), float(tick.ask)
+        if (not math.isfinite(bid) or not math.isfinite(ask)
+                or bid <= 0 or ask <= bid):
+            logger.warning(f"[SPREAD GATE] {symbol}: invalid quote; rejecting")
             return False
-            
-        return True
-    except Exception as e:
-        logger.error(f"Spread check error: {e}")
-        return True # Default to allow if check fails
-
-
+        cost_ratio = (ask - bid) / target
+        return math.isfinite(cost_ratio) and cost_ratio <= config.MAX_SPREAD_RATIO
+    except Exception as exc:
+        logger.error(f"[SPREAD GATE] {symbol}: validation failed; rejecting: {exc}")
+        return False
 
 
 def adapt_sl_tp_for_volatility(symbol: str, base_sl_multiplier: float, base_tp_multiplier: float) -> Tuple[float, float]:
@@ -8129,6 +8438,7 @@ def adapt_sl_tp_for_volatility(symbol: str, base_sl_multiplier: float, base_tp_m
         logger.error(f"[VOLATILITY ADAPT] Error: {e}")
 
 
+@serialized_account_execution
 def place_ai_trade(local_signal: Dict, account_equity: float, current_daily_pnl: float) -> bool:
     """
     SMC PIPELINE EXECUTION:
@@ -8138,6 +8448,11 @@ def place_ai_trade(local_signal: Dict, account_equity: float, current_daily_pnl:
         symbol = local_signal['symbol']
         direction = local_signal['direction']
         edge_score = local_signal.get('edge_score', 50.0)
+
+        _execution_latch = read_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER)
+        if _execution_latch or getattr(state, 'execution_uncertain', False):
+            logger.critical(f"[EXECUTION HALT] unresolved account execution: {_execution_latch}")
+            return "EXECUTION_UNCERTAIN"
         
         # Gap 4 FIX: MUST use orchestrated CapitalController risk
         if 'risk_percent_override' not in local_signal:
@@ -8188,7 +8503,11 @@ def place_ai_trade(local_signal: Dict, account_equity: float, current_daily_pnl:
                 logger.warning(f"[EXEC GATE] {symbol} {direction} rejected by quality filter: {quality_reason}")
                 return False
         except Exception as _qe:
-            logger.debug(f"[QUALITY FILTER] Check skipped on {symbol}: {_qe}")
+            # A failed quality check is missing safety information, not
+            # permission to trade. Fail closed so an exception cannot bypass
+            # the scalping quality gate.
+            logger.error(f"[QUALITY FILTER] {symbol}: check failed; rejecting candidate: {_qe}")
+            return False
 
         # 2. EXECUTION PARAMETERS
         # ---------------------------------------------------------------------
@@ -8385,10 +8704,17 @@ def place_ai_trade(local_signal: Dict, account_equity: float, current_daily_pnl:
 
         # ?? FINAL BROKER STOP-LEVEL GUARD (spread-aware, BID/ASK-correct) ????
         # Re-fetch tick just before order submission in case price moved.
-        tick_final   = mt5.symbol_info_tick(symbol)
-        final_entry  = tick_final.ask if direction == 'BUY' else tick_final.bid
+        tick_final = mt5.symbol_info_tick(symbol)
+        if tick_final is None:
+            logger.warning(f"[EXEC VETO] {symbol}: final MT5 tick unavailable; order not submitted")
+            return False
+        final_entry = tick_final.ask if direction == 'BUY' else tick_final.bid
         spread_final = tick_final.ask - tick_final.bid
-        broker_min   = get_broker_min_sl_distance(symbol, final_entry)
+        if (not math.isfinite(float(final_entry)) or not math.isfinite(float(spread_final))
+                or final_entry <= 0 or spread_final < 0):
+            logger.warning(f"[EXEC VETO] {symbol}: invalid final MT5 quote; order not submitted")
+            return False
+        broker_min = get_broker_min_sl_distance(symbol, final_entry)
 
         # Effective minimum distance = max(broker_min x 2, spread x MIN_SL_SPREAD_MULT)
         effective_min_dist = max(broker_min * 2.0, spread_final * config.MIN_SL_SPREAD_MULT)
@@ -8431,6 +8757,22 @@ def place_ai_trade(local_signal: Dict, account_equity: float, current_daily_pnl:
             )
             return False
 
+        # The stop-level guard above may have widened the structural stop.
+        # Recalculate volume from the final entry/SL pair; never reuse a lot
+        # sized against the earlier stop distance.
+        _final_sizing = calculate_verified_order_volume(
+            symbol, direction, final_entry, sl, risk_money, account_equity
+        )
+        if not _final_sizing["accepted"]:
+            logger.warning(
+                f"[FINAL SIZE VETO] {symbol}: {_final_sizing['reason']} "
+                f"(entry={final_entry:.{digits}f}, sl={sl:.{digits}f})"
+            )
+            return False
+        lot_size = _final_sizing["lot_size"]
+        actual_risk_pct = _final_sizing["actual_risk_percent"]
+        actual_risk_dollars = _final_sizing["actual_risk_dollars"]
+
         request = {
             "action": mt5.TRADE_ACTION_DEAL,
             "symbol": symbol,
@@ -8458,9 +8800,134 @@ def place_ai_trade(local_signal: Dict, account_equity: float, current_daily_pnl:
         else:
             request["type_filling"] = mt5.ORDER_FILLING_RETURN
         
+        _correlation_ok, _correlation_reason = correlation_tracker.should_allow_trade(symbol)
+        if not _correlation_ok:
+            logger.warning(f"[CORRELATION RISK VETO] {symbol}: {_correlation_reason}")
+            return False
+
+        _account_gate_ok, _account_gate_reason = risk_limits.check_account_exposure(
+            mt5, symbol, direction, actual_risk_pct,
+            config.MAX_CONCURRENT_TRADES,
+            risk_limits.PLATFORM_MAX_DAILY_LOSS_PERCENT,
+            account_equity=account_equity,
+        )
+        if not _account_gate_ok:
+            logger.warning(f"[ACCOUNT RISK VETO] {symbol}: {_account_gate_reason}")
+            return False
+
+        # MT5 preflight: retcode=0 is a successful OrderCheck result.
+        # A successful check is not a fill guarantee; order_send and the
+        # subsequent execution reconciliation remain authoritative.
+        check = mt5.order_check(request)
+        if check is None or getattr(check, "retcode", None) != 0:
+            logger.warning(
+                f"[ORDER CHECK VETO] {symbol}: "
+                f"{getattr(check, 'retcode', 'NO_RESULT')} "
+                f"{getattr(check, 'comment', '')}"
+            )
+            return False
+
+        # Until strategy-specific netting allocation is implemented, this
+        # execution path requires hedging semantics for unambiguous ownership.
+        _account = mt5.account_info()
+        _hedging_mode = getattr(mt5, 'ACCOUNT_MARGIN_MODE_RETAIL_HEDGING', 2)
+        if _account is None or getattr(_account, 'margin_mode', None) != _hedging_mode:
+            logger.error("[EXECUTION HALT] primary scalping entry requires an MT5 hedging account")
+            return False
+
         result = mt5.order_send(request)
-        
-        if result and result.retcode == mt5.TRADE_RETCODE_DONE:
+        _execution = classify_market_order_result(result, mt5)
+        if _execution.status == ExecutionStatus.REJECTED:
+            mt5_err = mt5.last_error()
+            logger.error(f"[ORDER REJECTED] retcode={getattr(result, 'retcode', None)}, mt5_err={mt5_err}, comment={getattr(result, 'comment', '')}")
+            return "ORDER_FAILED"
+
+        if _execution.status in (ExecutionStatus.UNKNOWN, ExecutionStatus.UNRECONCILED):
+            state.execution_uncertain = True
+            _latched = write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, symbol, _execution.reason, _execution.order_ticket, _execution.deal_ticket, _execution.filled_volume)
+            logger.critical(f"[EXECUTION UNCERTAIN] {symbol}: {_execution.reason}; durable_latch={_latched}")
+            if not _latched:
+                raise SystemExit("Execution latch could not be persisted; terminating bot process.")
+            send_telegram_notification(f"<b>EXECUTION SAFETY HALT</b>\\n{symbol}: broker response could not be reconciled. All new entries are blocked pending manual broker review.")
+            return "EXECUTION_UNCERTAIN"
+
+        _execution = reconcile_market_order_position(mt5, _execution, symbol, MAGIC_NUMBER)
+        if _execution.status == ExecutionStatus.UNRECONCILED:
+            state.execution_uncertain = True
+            _latched = write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, symbol, _execution.reason, _execution.order_ticket, _execution.deal_ticket, _execution.filled_volume)
+            logger.critical(f"[POSITION RECONCILIATION HALT] {symbol}: {_execution.reason}; durable_latch={_latched}")
+            if not _latched:
+                raise SystemExit("Execution latch could not be persisted; terminating bot process.")
+            send_telegram_notification(f"<b>EXECUTION SAFETY HALT</b>\\n{symbol}: fill reported but position identity could not be confirmed. Manual broker reconciliation required.")
+            return "EXECUTION_UNCERTAIN"
+
+        ticket = _execution.position_ticket
+        if not ticket:
+            state.execution_uncertain = True
+            write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, symbol, "reconciled fill did not produce a position ticket", _execution.order_ticket, _execution.deal_ticket, _execution.filled_volume)
+            return "EXECUTION_UNCERTAIN"
+
+        _requested_volume = float(lot_size)
+        lot_size = float(_execution.filled_volume)
+        if _requested_volume <= 0 or lot_size > _requested_volume + 1e-9:
+            state.execution_uncertain = True
+            write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, symbol, "broker fill volume exceeds submitted volume", _execution.order_ticket, _execution.deal_ticket, lot_size)
+            return "EXECUTION_UNCERTAIN"
+        if _execution.status == ExecutionStatus.PARTIALLY_FILLED:
+            # A partial market execution can leave residual volume working
+            # under the original order ticket on RETURN-capable venues.
+            # Cancel and verify any remainder before the bot resumes entries.
+            try:
+                _residual_orders = mt5.orders_get(ticket=_execution.order_ticket)
+            except Exception:
+                _residual_orders = None
+            if _residual_orders is None:
+                state.execution_uncertain = True
+                _saved = write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, symbol, "could not verify residual order after partial fill", _execution.order_ticket, _execution.deal_ticket, lot_size)
+                if not _saved:
+                    raise SystemExit("Partial-fill residual latch persistence failed")
+                return "EXECUTION_UNCERTAIN"
+            if _residual_orders:
+                _cancelled = order_delete_compat(_execution.order_ticket)
+                try:
+                    _remaining_orders = mt5.orders_get(ticket=_execution.order_ticket)
+                except Exception:
+                    _remaining_orders = None
+                if not _cancelled or _remaining_orders is None or _remaining_orders:
+                    state.execution_uncertain = True
+                    _saved = write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, symbol, "partial fill residual order could not be cancelled and verified", _execution.order_ticket, _execution.deal_ticket, lot_size)
+                    if not _saved:
+                        raise SystemExit("Partial-fill residual latch persistence failed")
+                    return "EXECUTION_UNCERTAIN"
+            _fill_ratio = lot_size / _requested_volume
+            actual_risk_pct *= _fill_ratio
+            actual_risk_dollars *= _fill_ratio
+            logger.warning(f"[PARTIAL FILL] {symbol}: requested={_requested_volume}, filled={lot_size}; residual order cancellation verified")
+        final_entry = float(_execution.fill_price)
+        try:
+            _filled_loss = mt5.order_calc_profit(
+                mt5.ORDER_TYPE_BUY if direction == 'BUY' else mt5.ORDER_TYPE_SELL,
+                symbol, lot_size, final_entry, sl,
+            )
+        except Exception:
+            _filled_loss = None
+        if _filled_loss is None or not math.isfinite(float(_filled_loss)):
+            state.execution_uncertain = True
+            _saved = write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, symbol, "could not verify actual filled-volume risk at execution price", _execution.order_ticket, _execution.deal_ticket, lot_size)
+            if not _saved:
+                raise SystemExit("Filled-risk latch persistence failed")
+            return "EXECUTION_UNCERTAIN"
+        actual_risk_dollars = abs(float(_filled_loss))
+        actual_risk_pct = actual_risk_dollars / account_equity * 100.0
+        if actual_risk_pct > risk_limits.PLATFORM_MAX_RISK_PER_TRADE_PERCENT:
+            state.execution_uncertain = True
+            _saved = write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, symbol, "actual filled-volume risk exceeds platform hard cap", _execution.order_ticket, _execution.deal_ticket, lot_size)
+            if not _saved:
+                raise SystemExit("Filled-risk cap latch persistence failed")
+            send_telegram_notification(f"<b>EXECUTION SAFETY HALT</b>\\n{symbol}: verified fill risk exceeds the platform cap; manual intervention required.")
+            return "EXECUTION_UNCERTAIN"
+
+        if _execution.status in (ExecutionStatus.FILLED, ExecutionStatus.PARTIALLY_FILLED):
             sl_dist_pts = abs(final_entry - sl)
             spread_at_open = tick_final.ask - tick_final.bid
             rr_ratio = abs(tp - final_entry) / sl_dist_pts if sl_dist_pts > 0 else 0
@@ -8469,7 +8936,7 @@ def place_ai_trade(local_signal: Dict, account_equity: float, current_daily_pnl:
                 f"Entry:{final_entry:.{digits}f} SL:{sl:.{digits}f} TP:{tp:.{digits}f} | "
                 f"SL_dist:{sl_dist_pts:.{digits}f} Spread:{spread_at_open:.{digits}f} "
                 f"Ratio:{spread_at_open/sl_dist_pts*100:.1f}% | RR:1:{rr_ratio:.1f} | "
-                f"Risk:{final_risk_percent:.2f}% Edge:{edge_score}"
+                f"Risk:{actual_risk_pct:.2f}% (target {final_risk_percent:.2f}%) Edge:{edge_score}"
             )
             # Telegram trade alert
             _portfolio_pct = (len(state.open_positions) * config.BASE_RISK_PERCENT)
@@ -8487,12 +8954,12 @@ def place_ai_trade(local_signal: Dict, account_equity: float, current_daily_pnl:
                 f"SL: <code>{sl:.{digits}f}</code> ({sl_dist_pts:.{digits}f} pts | {sl_dist_pts/final_entry*100:.2f}%)\n"
                 f"TP: <code>{tp:.{digits}f}</code> (RR 1:{rr_ratio:.1f})\n"
                 f"Spread: {spread_at_open:.{digits}f} ({spread_at_open/sl_dist_pts*100:.1f}% of SL dist)\n"
-                f"Lot: {lot_size} | Risk: {final_risk_percent:.2f}% | Edge: {edge_score:.0f}\n"
+                f"Lot: {lot_size} | Actual risk: {actual_risk_pct:.2f}% (target {final_risk_percent:.2f}%) | Edge: {edge_score:.0f}\n"
                 f"Portfolio risk: ~{_portfolio_pct:.1f}% | Equity: ${account_equity:.2f}"
             )
             async_logger.log_trade_async({
-                'timestamp': datetime.utcnow().isoformat(), 'ticket': result.order, 'symbol': symbol,
-                'direction': direction, 'entry_price': request['price'], 'stop_loss': sl,
+                'timestamp': datetime.utcnow().isoformat(), 'ticket': ticket, 'symbol': symbol,
+                'direction': direction, 'entry_price': final_entry, 'stop_loss': sl,
                 # BUG FIX: this was hardcoded 'EDGE_ENGINE' for every trade that flows
                 # through this shared pipeline -- i.e. BOTH Shaakuni SSM and EMA Scalp
                 # Cross, the two live strategies that call place_ai_trade(). Since
@@ -8514,7 +8981,7 @@ def place_ai_trade(local_signal: Dict, account_equity: float, current_daily_pnl:
                 # just wasn't threaded through to the DB write until now.
                 'take_profit': tp, 'lot_size': lot_size,
                 'strategy_name': local_signal.get('setup_type', 'EDGE_ENGINE'),
-                'ai_risk_percent': final_risk_percent,
+                'ai_risk_percent': actual_risk_pct,
                 'metadata': {
                     'edge_score': edge_score,
                     'spread_at_open': spread_at_open,
@@ -8561,7 +9028,7 @@ def place_ai_trade(local_signal: Dict, account_equity: float, current_daily_pnl:
             # Pass Edge parameters into state management
             _strat_t = local_signal.get('strategy_type', 'GENERIC')
             _aox_fib = local_signal.get('aox_fib', None)   # SD levels for AOX TP management
-            state.open_positions[result.order] = {
+            state.open_positions[ticket] = {
                 'params': {
                     'sl':            sl,
                     'tp':            tp,
@@ -8676,31 +9143,143 @@ def weekend_state(now_ny: Optional[datetime] = None) -> str:
     return 'OPEN'
 
 
-def order_delete_compat(ticket) -> bool:
-    """
-    Cancel a pending order.
-
-    The MetaTrader5 python package has no mt5.order_delete() -- pending orders
-    are removed with an order_send(TRADE_ACTION_REMOVE) request. Calling the
-    non-existent attribute raised:
-        module 'MetaTrader5' has no attribute 'order_delete'
-    """
+@serialized_account_execution
+def order_delete_compat(ticket, close_if_activated: bool = False) -> bool:
+    """Cancel a pending order only after broker history proves no fill remains."""
     try:
-        fn = getattr(mt5, 'order_delete', None)
-        if callable(fn):
-            return bool(fn(ticket))
-        res = mt5.order_send({
-            "action": mt5.TRADE_ACTION_REMOVE,
-            "order": int(ticket),
-        })
-        ok = bool(res) and getattr(res, 'retcode', None) == mt5.TRADE_RETCODE_DONE
-        if not ok:
-            logger.warning(f"[CANCEL] could not remove pending order #{ticket}: "
-                           f"{getattr(res, 'comment', 'no result')}")
-        return ok
-    except Exception as e:
-        logger.error(f"[CANCEL] order removal failed for #{ticket}: {e}")
+        order_id = int(ticket)
+    except (TypeError, ValueError, OverflowError):
         return False
+
+    try:
+        live_orders = mt5.orders_get(ticket=order_id)
+    except Exception as exc:
+        live_orders = None
+        reason = f"pending-order lookup failed ({type(exc).__name__})"
+    else:
+        reason = "pending-order lookup returned None"
+    if live_orders is None:
+        state.execution_uncertain = True
+        if not write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER,
+                                     "PENDING_CANCEL", reason, order_id):
+            raise SystemExit("Pending-order cancellation latch persistence failed")
+        logger.critical(f"[CANCEL HALT] #{order_id}: {reason}; new entries halted")
+        return False
+    if len(live_orders) > 1:
+        reason = f"multiple live pending-order rows for ticket {order_id}"
+        state.execution_uncertain = True
+        if not write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER,
+                                     "PENDING_CANCEL", reason, order_id):
+            raise SystemExit("Pending-order ambiguity latch persistence failed")
+        return False
+
+    if live_orders:
+        order = live_orders[0]
+    else:
+        try:
+            history_orders = mt5.history_orders_get(ticket=order_id)
+        except Exception as exc:
+            history_orders = None
+            reason = f"pending-order history lookup failed ({type(exc).__name__})"
+        else:
+            reason = "pending order absent from live and history queries"
+        if not history_orders or len(history_orders) != 1:
+            state.execution_uncertain = True
+            if not write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER,
+                                         "PENDING_CANCEL", reason, order_id):
+                raise SystemExit("Pending-order history latch persistence failed")
+            logger.critical(f"[CANCEL HALT] #{order_id}: {reason}; new entries halted")
+            return False
+        order = history_orders[0]
+
+    if getattr(order, "magic", None) != MAGIC_NUMBER:
+        logger.error(f"[CANCEL] Refusing to cancel order #{order_id} owned by another strategy")
+        return False
+
+    if live_orders:
+        result = mt5.order_send({
+            "action": mt5.TRADE_ACTION_REMOVE, "order": order_id,
+        })
+        if not result or getattr(result, "retcode", None) != mt5.TRADE_RETCODE_DONE:
+            logger.warning(
+                f"[CANCEL] remove request for #{order_id} returned "
+                f"{getattr(result, 'comment', 'no result') if result else 'no result'}; "
+                "broker history will decide whether it is safe"
+            )
+
+    try:
+        expected_order_volume = float(
+            getattr(order, "volume_current", 0.0)
+            or getattr(order, "volume_initial", 0.0)
+            or getattr(order, "volume", 0.0)
+        )
+    except (TypeError, ValueError, OverflowError):
+        expected_order_volume = 0.0
+    if not math.isfinite(expected_order_volume) or expected_order_volume <= 0:
+        reason = f"pending order #{order_id} has invalid remaining/initial volume"
+        state.execution_uncertain = True
+        if not write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER,
+                                     order.symbol, reason, order_id):
+            raise SystemExit("Pending-order volume latch persistence failed")
+        return False
+
+    outcome = reconcile_pending_order_activation(
+        mt5, order_id, order.symbol, MAGIC_NUMBER, expected_order_volume
+    )
+    reason = ""
+    # Confirm no residual pending volume remains, regardless of whether the
+    # first cancel response claimed success or the opening deal already mapped.
+    try:
+        residual_orders = mt5.orders_get(ticket=order_id)
+    except Exception:
+        residual_orders = None
+    if residual_orders is None:
+        reason = "post-cancel pending-order lookup returned an error"
+    elif residual_orders:
+        mt5.order_send({"action": mt5.TRADE_ACTION_REMOVE, "order": order_id})
+        try:
+            remaining_orders = mt5.orders_get(ticket=order_id)
+        except Exception:
+            remaining_orders = None
+        if remaining_orders is None or remaining_orders:
+            reason = "residual pending order could not be cancelled and verified"
+        else:
+            outcome = reconcile_pending_order_activation(
+                mt5, order_id, order.symbol, MAGIC_NUMBER, expected_order_volume
+            )
+
+    if not reason and outcome.status == ExecutionStatus.REJECTED:
+        logger.info(f"[CANCEL] Broker history confirms pending order #{order_id} ended without a fill")
+        return True
+    if not reason and outcome.status in (ExecutionStatus.FILLED, ExecutionStatus.PARTIALLY_FILLED) and outcome.position_ticket:
+        if close_if_activated:
+            try:
+                positions = mt5.positions_get(ticket=outcome.position_ticket)
+            except Exception:
+                positions = None
+            if positions and len(positions) == 1:
+                logger.warning(
+                    f"[CANCEL] Order #{order_id} activated during weekend flatten; "
+                    f"closing resulting position #{outcome.position_ticket}"
+                )
+                return close_position_safely(positions[0], "PendingCancelRace")
+            reason = "pending order activated but resulting live position could not be verified"
+        else:
+            reason = (
+                f"pending order #{order_id} activated during cancellation as position "
+                f"#{outcome.position_ticket}; retain strategy state for watcher reconciliation"
+            )
+    elif not reason:
+        reason = f"pending-order cancellation unresolved: {outcome.reason}"
+
+    state.execution_uncertain = True
+    if not write_execution_latch(
+        DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, order.symbol,
+        reason, outcome.order_ticket or order_id, outcome.deal_ticket, outcome.filled_volume,
+    ):
+        raise SystemExit("Pending-order cancellation uncertainty latch persistence failed")
+    logger.critical(f"[CANCEL HALT] #{order_id}: {reason}; new entries halted")
+    return False
 
 
 def flatten_for_weekend() -> int:
@@ -8716,34 +9295,43 @@ def flatten_for_weekend() -> int:
     """
     closed = 0
     try:
-        for pos in (mt5.positions_get() or []):
+        positions = mt5.positions_get()
+        if positions is None:
+            state.execution_uncertain = True
+            reason = "weekend flatten could not read broker positions"
+            if not write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER,
+                                         "WEEKEND_FLAT", reason):
+                raise SystemExit("Weekend position snapshot latch persistence failed")
+            logger.critical(f"[WEEKEND HALT] {reason}; new entries halted")
+            return closed
+        for pos in positions:
             if pos.magic != MAGIC_NUMBER:
                 continue
-            tick = mt5.symbol_info_tick(pos.symbol)
-            if not tick:
-                continue
-            res = mt5.order_send({
-                "action": mt5.TRADE_ACTION_DEAL, "position": pos.ticket,
-                "symbol": pos.symbol, "volume": pos.volume,
-                "type": mt5.ORDER_TYPE_SELL if pos.type == 0 else mt5.ORDER_TYPE_BUY,
-                "price": tick.bid if pos.type == 0 else tick.ask,
-                "deviation": 50, "magic": MAGIC_NUMBER,
-                "comment": "WeekendFlat",
-                "type_time": mt5.ORDER_TIME_GTC, "type_filling": mt5.ORDER_FILLING_IOC,
-            })
-            if res and getattr(res, 'retcode', None) == mt5.TRADE_RETCODE_DONE:
+            if close_position_safely(pos, "WeekendFlat"):
                 closed += 1
-                logger.info(f"[WEEKEND] closed {pos.symbol} #{pos.ticket} before the weekly close")
+                logger.info(f"[WEEKEND] broker-confirmed close {pos.symbol} #{pos.ticket}")
             else:
-                logger.warning(f"[WEEKEND] could not close {pos.symbol} #{pos.ticket}: "
-                               f"{getattr(res, 'comment', 'no result')}")
+                logger.warning(f"[WEEKEND] close for {pos.symbol} #{pos.ticket} was not confirmed")
 
-        for order in (mt5.orders_get() or []):
+        orders = mt5.orders_get()
+        if orders is None:
+            state.execution_uncertain = True
+            reason = "weekend flatten could not read broker pending orders"
+            if not write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER,
+                                         "WEEKEND_FLAT", reason):
+                raise SystemExit("Weekend pending-order snapshot latch persistence failed")
+            logger.critical(f"[WEEKEND HALT] {reason}; new entries halted")
+            return closed
+        for order in orders:
             if getattr(order, 'magic', None) != MAGIC_NUMBER:
                 continue
-            order_delete_compat(order.ticket)
-            closed += 1
-            logger.info(f"[WEEKEND] cancelled resting order {order.symbol} #{order.ticket}")
+            if order_delete_compat(order.ticket, close_if_activated=True):
+                closed += 1
+                logger.info(f"[WEEKEND] broker-confirmed cancellation {order.symbol} #{order.ticket}")
+            else:
+                logger.warning(f"[WEEKEND] cancellation for {order.symbol} #{order.ticket} was not confirmed")
+    except SystemExit:
+        raise
     except Exception as e:
         logger.error(f"[WEEKEND] flatten failed: {e}")
     return closed
@@ -8896,6 +9484,7 @@ def detect_fpfvg(df_m1: 'pd.DataFrame', direction: str) -> float:
     return 0.0
 
 
+@serialized_account_execution
 def execute_aox_layer(symbol: str, direction: str, entry_price: float,
                       sl: float, tp: float, risk_fraction: float,
                       layer_name: str, account_equity: float,
@@ -8941,16 +9530,9 @@ def execute_aox_layer(symbol: str, direction: str, entry_price: float,
             account_equity=account_equity, pattern_health=_cc_pattern_health,
         )
 
-        # PORTFOLIO GATE FIX: AOX previously bypassed SymbolCorrelationTracker,
-        # MAX_CONCURRENT_TRADES, and the 25% total-portfolio-risk cap entirely
-        # -- all three only ever checked in the shared setup pipeline
-        # (Shaakuni/EMA scalp). Same architectural gap as the ban/unban and
-        # sizing fixes; see portfolio_risk_gates_allow's docstring.
-        _gate_ok, _gate_reason = portfolio_risk_gates_allow(symbol, _final_risk_pct, direction)
-        if not _gate_ok:
-            logger.info(f"[AOX {layer_name}] {symbol}: blocked by {_gate_reason}")
-            return 0
-
+        # Account-wide risk is checked again after broker-normalised volume
+        # is known below. A pre-sizing percentage is not a reliable measure
+        # of actual committed risk (especially for fractional AOX layers).
         risk_amount = account_equity * (_final_risk_pct / 100.0) * risk_fraction
         sl_dist     = abs(entry_price - sl)
         if sl_dist <= 0: return 0
@@ -8997,6 +9579,25 @@ def execute_aox_layer(symbol: str, direction: str, entry_price: float,
         order_type = mt5.ORDER_TYPE_BUY if direction == 'BUY' else mt5.ORDER_TYPE_SELL
         price      = tick.ask if direction == 'BUY' else tick.bid
 
+        try:
+            _aox_projected_loss = mt5.order_calc_profit(
+                order_type, symbol, float(lot_size), float(price), float(sl)
+            )
+            _aox_projected_loss = abs(float(_aox_projected_loss))
+            if not math.isfinite(_aox_projected_loss) or _aox_projected_loss <= 0:
+                raise ValueError("invalid projected loss")
+            _aox_actual_risk_pct = _aox_projected_loss / float(account_equity) * 100.0
+        except Exception as exc:
+            logger.error(f"[AOX {layer_name}] {symbol}: cannot verify final layer risk: {exc}")
+            return 0
+
+        _gate_ok, _gate_reason = portfolio_risk_gates_allow(
+            symbol, _aox_actual_risk_pct, direction
+        )
+        if not _gate_ok:
+            logger.info(f"[AOX {layer_name}] {symbol}: blocked by {_gate_reason}")
+            return 0
+
         request = {
             "action": mt5.TRADE_ACTION_DEAL, "symbol": symbol,
             "volume": lot_size, "type": order_type, "price": price,
@@ -9005,8 +9606,96 @@ def execute_aox_layer(symbol: str, direction: str, entry_price: float,
             "comment": f"AOX_{layer_name}_{risk_fraction:.0%}",
             "type_filling": fill,
         }
+        # Preflight each AOX layer independently: every layer is a
+        # separate broker order and must pass its own margin/stops/volume check.
+        check = mt5.order_check(request)
+        if check is None or getattr(check, "retcode", None) != 0:
+            logger.warning(
+                f"[AOX {layer_name}] {symbol}: order check rejected "
+                f"({getattr(check, 'retcode', 'NO_RESULT')} "
+                f"{getattr(check, 'comment', '')})")
+            return 0
+
+        _execution_latch = read_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER)
+        if _execution_latch or getattr(state, 'execution_uncertain', False):
+            logger.critical(f"[AOX HALT] unresolved account execution: {_execution_latch}")
+            return 0
+
+        _account = mt5.account_info()
+        _hedging_mode = getattr(mt5, 'ACCOUNT_MARGIN_MODE_RETAIL_HEDGING', 2)
+        if _account is None or getattr(_account, 'margin_mode', None) != _hedging_mode:
+            logger.error(f"[AOX HALT] {symbol}: execution requires a hedging account")
+            return 0
+
         result = mt5.order_send(request)
-        if result and result.retcode == mt5.TRADE_RETCODE_DONE:
+        _aox_execution = classify_market_order_result(result, mt5)
+        if _aox_execution.status not in (ExecutionStatus.FILLED, ExecutionStatus.PARTIALLY_FILLED):
+            if _aox_execution.status != ExecutionStatus.REJECTED:
+                state.execution_uncertain = True
+                _saved = write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, symbol, _aox_execution.reason, _aox_execution.order_ticket, _aox_execution.deal_ticket, _aox_execution.filled_volume)
+                logger.critical(f"[AOX EXECUTION HALT] {symbol}: {_aox_execution.reason}; durable_latch={_saved}")
+                if not _saved:
+                    raise SystemExit("AOX execution latch persistence failed")
+            return 0
+        _aox_execution = reconcile_market_order_position(mt5, _aox_execution, symbol, MAGIC_NUMBER)
+        if _aox_execution.status == ExecutionStatus.UNRECONCILED:
+            state.execution_uncertain = True
+            _saved = write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, symbol, _aox_execution.reason, _aox_execution.order_ticket, _aox_execution.deal_ticket, _aox_execution.filled_volume)
+            logger.critical(f"[AOX POSITION HALT] {symbol}: {_aox_execution.reason}; durable_latch={_saved}")
+            if not _saved:
+                raise SystemExit("AOX position latch persistence failed")
+            return 0
+        ticket = _aox_execution.position_ticket
+        _requested_volume = float(lot_size)
+        lot_size = float(_aox_execution.filled_volume)
+        if not ticket or _requested_volume <= 0 or lot_size > _requested_volume + 1e-9:
+            state.execution_uncertain = True
+            _saved = write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, symbol, "AOX fill ticket/volume mismatch", _aox_execution.order_ticket, _aox_execution.deal_ticket, lot_size)
+            if not _saved:
+                raise SystemExit("AOX volume latch persistence failed")
+            return 0
+        if _aox_execution.status == ExecutionStatus.PARTIALLY_FILLED:
+            try:
+                _residual_orders = mt5.orders_get(ticket=_aox_execution.order_ticket)
+            except Exception:
+                _residual_orders = None
+            if _residual_orders is None:
+                state.execution_uncertain = True
+                _saved = write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, symbol, "AOX partial-fill residual could not be inspected", _aox_execution.order_ticket, _aox_execution.deal_ticket, lot_size)
+                if not _saved:
+                    raise SystemExit("AOX residual latch persistence failed")
+                return 0
+            if _residual_orders:
+                _cancelled = order_delete_compat(_aox_execution.order_ticket)
+                try:
+                    _remaining = mt5.orders_get(ticket=_aox_execution.order_ticket)
+                except Exception:
+                    _remaining = None
+                if not _cancelled or _remaining is None or _remaining:
+                    state.execution_uncertain = True
+                    _saved = write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, symbol, "AOX partial residual cancellation could not be verified", _aox_execution.order_ticket, _aox_execution.deal_ticket, lot_size)
+                    if not _saved:
+                        raise SystemExit("AOX residual latch persistence failed")
+                    return 0
+            logger.warning(f"[AOX PARTIAL FILL] {symbol}: filled={lot_size}; residual cancellation verified")
+        price = float(_aox_execution.fill_price)
+        try:
+            _filled_loss = mt5.order_calc_profit(order_type, symbol, lot_size, price, sl)
+        except Exception:
+            _filled_loss = None
+        if _filled_loss is None or not math.isfinite(float(_filled_loss)):
+            state.execution_uncertain = True
+            _saved = write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, symbol, "AOX filled risk unavailable", _aox_execution.order_ticket, _aox_execution.deal_ticket, lot_size)
+            if not _saved:
+                raise SystemExit("AOX filled-risk latch persistence failed")
+            return 0
+        if abs(float(_filled_loss)) > risk_amount:
+            state.execution_uncertain = True
+            _saved = write_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER, symbol, "AOX actual filled risk exceeds layer allocation", _aox_execution.order_ticket, _aox_execution.deal_ticket, lot_size)
+            if not _saved:
+                raise SystemExit("AOX risk-allocation latch persistence failed")
+            return 0
+        if _aox_execution.status in (ExecutionStatus.FILLED, ExecutionStatus.PARTIALLY_FILLED):
             logger.info(
                 f"[AOX {layer_name}] {symbol} {direction}: "
                 f"lot={lot_size} ({risk_fraction:.0%} risk) "
@@ -9026,7 +9715,7 @@ def execute_aox_layer(symbol: str, direction: str, entry_price: float,
             state.daily_trades += 1
             # Store strategy_type in open_positions so manage_all_positions routes correctly
             if not hasattr(state, 'open_positions'): state.open_positions = {}
-            state.open_positions[result.order] = {
+            state.open_positions[ticket] = {
                 'params': {
                     'sl': sl, 'tp': tp, 'initial_sl': sl,
                     'entry_price': price, 'symbol': symbol,
@@ -9052,7 +9741,7 @@ def execute_aox_layer(symbol: str, direction: str, entry_price: float,
             # update_closed_trades() needs no changes since it already closes out
             # anything present in state.open_positions generically by ticket.
             async_logger.log_trade_async({
-                'timestamp': datetime.utcnow().isoformat(), 'ticket': result.order, 'symbol': symbol,
+                'timestamp': datetime.utcnow().isoformat(), 'ticket': ticket, 'symbol': symbol,
                 'direction': direction, 'entry_price': price, 'stop_loss': sl,
                 'take_profit': tp, 'lot_size': lot_size, 'strategy_name': 'AOX',
                 # Decision journal for this AOX layer (decision_journal.py).
@@ -9062,7 +9751,7 @@ def execute_aox_layer(symbol: str, direction: str, entry_price: float,
                 'metadata': {'layer': layer_name, 'risk_fraction': risk_fraction,
                              'journal': journal},
             })
-            return result.order
+            return ticket
         else:
             logger.warning(f"[AOX {layer_name}] {symbol}: failed retcode={result.retcode if result else 'None'}")
     except Exception as e:
@@ -11360,6 +12049,7 @@ def strategy_banko_smc(df_m15: Optional['pd.DataFrame'],
 
 
 
+@serialized_account_execution
 def place_swappy_pending_order(symbol: str, sw: dict, direction: str,
                                entry_price: float, sl: float, account_equity: float,
                                df_m5: Optional['pd.DataFrame'] = None) -> bool:
@@ -11387,6 +12077,11 @@ def place_swappy_pending_order(symbol: str, sw: dict, direction: str,
     # Checked against the broker rather than against state.swappy_pending: the
     # broker is the truth after a restart, and an order this bot forgot about
     # is exactly the one that would otherwise be duplicated.
+    _execution_latch = read_execution_latch(DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER)
+    if _execution_latch or getattr(state, 'execution_uncertain', False):
+        logger.critical(f"[SWAPPY HALT] unresolved account execution: {_execution_latch}")
+        return False
+
     try:
         _existing = mt5.orders_get(symbol=symbol) or []
         _mine = [o for o in _existing if getattr(o, 'magic', None) == MAGIC_NUMBER]
@@ -11462,33 +12157,49 @@ def place_swappy_pending_order(symbol: str, sw: dict, direction: str,
         if _lesson_halve_size:
             _final_risk_pct = _final_risk_pct * 0.5
 
-        # PORTFOLIO GATE FIX: Swappy previously bypassed SymbolCorrelationTracker,
-        # MAX_CONCURRENT_TRADES, and the 25% total-portfolio-risk cap entirely
-        # -- all three only ever checked in the shared setup pipeline
-        # (Shaakuni/EMA scalp). Same architectural gap as the ban/unban and
-        # sizing fixes; see portfolio_risk_gates_allow's docstring.
-        _gate_ok, _gate_reason = portfolio_risk_gates_allow(symbol, _final_risk_pct, direction)
-        if not _gate_ok:
-            logger.info(f"[SWAPPY 3C] {symbol}: blocked by {_gate_reason}")
-            return False
-
+        # Verify the broker-projected pending-order risk after final volume sizing.
         risk_amount = account_equity * (_final_risk_pct / 100.0)
         sl_dist     = abs(entry_price - sl)
         if sl_dist <= 0: return False
 
-        tick_val  = sym_info.trade_tick_value
-        tick_size = sym_info.trade_tick_size
-        if tick_val and tick_val > 0 and tick_size > 0:
-            pip_value_per_lot = (tick_val / tick_size) * sym_info.point
-            lot_raw = risk_amount / max(sl_dist * (pip_value_per_lot / sym_info.point), 0.001)
-        else:
-            lot_raw = risk_amount / max(sl_dist * 10, 0.001)
+        _swappy_market_side = mt5.ORDER_TYPE_BUY if direction == 'BUY' else mt5.ORDER_TYPE_SELL
+        try:
+            _swappy_risk_per_lot = mt5.order_calc_profit(
+                _swappy_market_side, symbol, 1.0, float(entry_price), float(sl)
+            )
+            _swappy_risk_per_lot = abs(float(_swappy_risk_per_lot))
+            if not math.isfinite(_swappy_risk_per_lot) or _swappy_risk_per_lot <= 0:
+                raise ValueError("invalid broker risk per lot")
+        except Exception as exc:
+            logger.error(f"[SWAPPY 3C] {symbol}: broker risk calculation unavailable: {exc}")
+            return False
+        lot_raw = risk_amount / _swappy_risk_per_lot
 
         lot_step = sym_info.volume_step
         lot_size = risk_limits.floor_volume_to_step(
             lot_raw, lot_step, sym_info.volume_min, sym_info.volume_max)
         if lot_size <= 0:
             logger.info(f"[SWAPPY 3C] {symbol}: risk budget is below broker minimum volume; setup skipped")
+            return False
+
+        try:
+            _swappy_projected_loss = mt5.order_calc_profit(
+                _swappy_market_side, symbol, float(lot_size),
+                float(entry_price), float(sl)
+            )
+            _swappy_projected_loss = abs(float(_swappy_projected_loss))
+            if not math.isfinite(_swappy_projected_loss) or _swappy_projected_loss <= 0:
+                raise ValueError("invalid projected pending-order loss")
+            _swappy_actual_risk_pct = _swappy_projected_loss / float(account_equity) * 100.0
+        except Exception as exc:
+            logger.error(f"[SWAPPY 3C] {symbol}: final pending-order risk unavailable: {exc}")
+            return False
+
+        _gate_ok, _gate_reason = portfolio_risk_gates_allow(
+            symbol, _swappy_actual_risk_pct, direction
+        )
+        if not _gate_ok:
+            logger.info(f"[SWAPPY 3C] {symbol}: blocked by {_gate_reason}")
             return False
 
         # DYNAMIC TP FIX: was unconditionally 3:1 RR regardless of market
@@ -11530,6 +12241,15 @@ def place_swappy_pending_order(symbol: str, sw: dict, direction: str,
             "expiration":    int(expiry_dt.timestamp()),
             "type_filling":  fill,
         }
+        # Validate the pending stop request before it reaches the broker.
+        check = mt5.order_check(request)
+        if check is None or getattr(check, "retcode", None) != 0:
+            logger.warning(
+                f"[SWAPPY 3C] {symbol}: pending order check rejected "
+                f"({getattr(check, 'retcode', 'NO_RESULT')} "
+                f"{getattr(check, 'comment', '')})")
+            return False
+
         result = mt5.order_send(request)
         # This is the only TRADE_ACTION_PENDING (stop order) request in the
         # file. MT5 returns TRADE_RETCODE_PLACED (10008) for a successfully
@@ -11598,58 +12318,75 @@ def check_swappy_expirations():
 
     for ticket, info in list(state.swappy_pending.items()):
         if ticket not in order_ids:
-            state.swappy_triggered[ticket] = info  # triggered -> track for SL
-            to_remove.append(ticket)
-            if ticket in pos_ids:
-                # BUG FIX: Swappy trades were never logged to the trade DB at
-                # all -- place_swappy_pending_order() only ever wrote into
-                # state.swappy_pending/state.swappy_triggered, never
-                # state.open_positions and never log_trade_async(). Net
-                # effect: Swappy trades never appeared in
-                # trade_db.get_session_trades(), so ai_analyze_closed_trades()
-                # could never see a 'SWAPPY_3C' win rate to ban/unban by --
-                # same root cause as AOX (see execute_aox_layer). Fixed here,
-                # at the one point this function can tell the order actually
-                # FILLED into a live position rather than just expiring
-                # unfilled: register it in state.open_positions (same shape
-                # AOX/place_ai_trade use, so update_closed_trades() picks up
-                # its close/exit-reason bookkeeping with no changes needed
-                # there) and log it to the DB with strategy_name='SWAPPY_3C'.
+            # The pending-order ticket is NOT assumed to be the live position
+            # ticket. Join opening deals by deal.order, then resolve the exact
+            # position through deal.position_id before recording anything.
+            outcome = reconcile_pending_order_activation(
+                mt5, ticket, info['symbol'], MAGIC_NUMBER,
+                info.get('lot_size', 0.0), lookback_hours=24,
+            )
+            if outcome.status in (ExecutionStatus.FILLED, ExecutionStatus.PARTIALLY_FILLED):
+                position_ticket = outcome.position_ticket
+                # The helper performed a fresh exact-ticket positions_get;
+                # refresh the cycle snapshot so later close tracking sees it.
+                pos_ids.add(position_ticket)
                 if not hasattr(state, 'open_positions'): state.open_positions = {}
-                state.open_positions[ticket] = {
+                state.open_positions[position_ticket] = {
                     'params': {
                         'sl': info.get('sl', 0.0), 'tp': info.get('tp', 0.0),
                         'initial_sl': info.get('sl', 0.0),
-                        'entry_price': info.get('entry_price', 0.0), 'symbol': info['symbol'],
-                        'strategy_type': 'SWAPPY',
-                        'open_time': time.time(),
-                        'is_runner': False,
-                        'edge_score': 70.0,
-                        'exit_aggressiveness': 'HOLD',
-                        # entry_session/entry_hour/entry_adx -- see capture_entry_market_context's
-                        # docstring. Captured here at FILL-detection time (this branch only runs
-                        # once the pending order is confirmed to have become a live position),
-                        # not at the earlier pending-order placement -- closer to the real entry
-                        # moment than analyzing it whenever the loss eventually gets closed out.
+                        'entry_price': outcome.fill_price or info.get('entry_price', 0.0),
+                        'symbol': info['symbol'], 'strategy_type': 'SWAPPY',
+                        'open_time': time.time(), 'is_runner': False,
+                        'edge_score': 70.0, 'exit_aggressiveness': 'HOLD',
                         **capture_entry_market_context(info['symbol']),
                     }
                 }
+                state.swappy_triggered[position_ticket] = info
                 async_logger.log_trade_async({
-                    'timestamp': datetime.utcnow().isoformat(), 'ticket': ticket, 'symbol': info['symbol'],
-                    'direction': info['direction'], 'entry_price': info.get('entry_price', 0.0),
-                    'stop_loss': info.get('sl', 0.0), 'take_profit': info.get('tp', 0.0),
-                    'lot_size': info.get('lot_size', 0.0), 'strategy_name': 'SWAPPY_3C',
+                    'timestamp': datetime.utcnow().isoformat(),
+                    'ticket': position_ticket, 'symbol': info['symbol'],
+                    'direction': info['direction'],
+                    'entry_price': outcome.fill_price or info.get('entry_price', 0.0),
+                    'stop_loss': info.get('sl', 0.0),
+                    'take_profit': info.get('tp', 0.0),
+                    'lot_size': outcome.filled_volume, 'strategy_name': 'SWAPPY_3C',
                 })
-                # The order actually FILLED -- this is the one that matters, and
-                # it had no alert at all. A Swappy position could open, run and
-                # close without a single Telegram message about it.
                 send_telegram_notification(
-                    f"<b>TRADE OPENED</b>\n\n"
-                    f"<b>{info['symbol']}</b> {info['direction']} | Strategy: SWAPPY_3C\n"
-                    f"Entry: <code>{info.get('entry_price', 0.0):.5f}</code>\n"
-                    f"SL: <code>{info.get('sl', 0.0):.5f}</code>\n"
-                    f"TP: <code>{info.get('tp', 0.0):.5f}</code>\n"
-                    f"Lot: {info.get('lot_size', 0.0)}")
+                    f"<b>TRADE OPENED</b>\\n\\n"
+                    f"<b>{info['symbol']}</b> {info['direction']} | Strategy: SWAPPY_3C\\n"
+                    f"Entry: <code>{(outcome.fill_price or info.get('entry_price', 0.0)):.5f}</code>\\n"
+                    f"SL: <code>{info.get('sl', 0.0):.5f}</code>\\n"
+                    f"TP: <code>{info.get('tp', 0.0):.5f}</code>\\n"
+                    f"Lot: {outcome.filled_volume}")
+                if outcome.status == ExecutionStatus.PARTIALLY_FILLED:
+                    logger.critical(
+                        f"[SWAPPY HALT] order {ticket} partially activated as "
+                        f"position {position_ticket}; residual/order state requires review"
+                    )
+                    write_execution_latch(
+                        DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER,
+                        info['symbol'], "Swappy pending order partially filled; operator review required",
+                        order_ticket=ticket, filled_volume=outcome.filled_volume,
+                    )
+            elif outcome.status == ExecutionStatus.REJECTED:
+                logger.info(f"[SWAPPY EXPIRED] order {ticket} ended without a fill")
+            else:
+                # An expired/cancelled order has no opening deal. If the
+                # broker history is delayed or inconsistent, retain the
+                # pending record and halt new entries rather than mislabel it
+                # as an expiry or fabricate an open trade.
+                logger.critical(
+                    f"[SWAPPY HALT] pending order {ticket} disappeared but cannot be "
+                    f"reconciled: {outcome.reason}"
+                )
+                write_execution_latch(
+                    DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER,
+                    info['symbol'], outcome.reason, order_ticket=ticket,
+                    filled_volume=outcome.filled_volume,
+                )
+                continue
+            to_remove.append(ticket)
             continue
         sym  = info['symbol']
         tick = mt5.symbol_info_tick(sym)
@@ -11657,8 +12394,10 @@ def check_swappy_expirations():
         cur  = tick.bid
         if info['direction'] == 'BUY' and cur < info['setup_low']:
             logger.info(f"[SWAPPY CANCEL] {sym} BUY invalidated @ {cur:.4f} < setup_low {info['setup_low']:.4f}")
-            order_delete_compat(ticket)
-            to_remove.append(ticket)
+            if order_delete_compat(ticket):
+                to_remove.append(ticket)
+            else:
+                logger.critical(f"[SWAPPY CANCEL] {sym} order #{ticket} unresolved; retaining watcher state")
         elif info['direction'] == 'SELL' and cur > info['setup_high']:
             logger.info(f"[SWAPPY CANCEL] {sym} SELL invalidated @ {cur:.4f} > setup_high {info['setup_high']:.4f}")
             order_delete_compat(ticket)
@@ -11932,6 +12671,16 @@ def ai_trading_session():
                 time.sleep(30)
                 continue
 
+            # Re-check account mode on every loop, not only at initialization:
+            # an operator can switch the terminal to a real account while the
+            # connection remains healthy.
+            demo_ok, demo_reason = risk_limits.validate_demo_account(account_info)
+            if not demo_ok:
+                logger.critical(f"[DEMO SAFETY] Runtime account-mode change detected: {demo_reason}; stopping engine.")
+                send_telegram_notification(f"<b>DEMO SAFETY STOP</b> {demo_reason}")
+                mt5.shutdown()
+                break
+
             # --- EQUITY SANITY GATE ---
             # mt5.account_info() succeeds the moment the terminal is up, which
             # is BEFORE it has finished authenticating with the broker -- it
@@ -11995,8 +12744,15 @@ def ai_trading_session():
             # at all before this -- no baseline, no check. See risk_limits.py.
             _wk = risk_limits.iso_week_key()
             if getattr(state, 'weekly_key', None) != _wk:
-                state.weekly_start_equity, state.weekly_key = risk_limits.load_or_init_weekly_baseline(
-                    DATA_DIR, account_info.equity, _wk)
+                try:
+                    state.weekly_start_equity, state.weekly_key = risk_limits.load_or_init_weekly_baseline(
+                        DATA_DIR, account_info.equity, _wk)
+                except risk_limits.BaselineIntegrityError as baseline_error:
+                    logger.critical(f"[RISK HALT] Weekly baseline cannot be trusted: {baseline_error}")
+                    send_telegram_notification(
+                        f"<b>RISK HALT</b> Weekly baseline is corrupt or unavailable. "
+                        f"Trading stopped pending operator review: {baseline_error}")
+                    break
                 logger.info(f"[BASELINE] Weekly start equity ${state.weekly_start_equity:,.2f} for {_wk}")
 
             # --- 0. EQUITY PROTECTOR (The "Stop Loss" for the Account) ---
@@ -12197,8 +12953,29 @@ def ai_trading_session():
             
             # logger.debug(f" [LOOP] Processing {len(actual_symbols)} symbols...")
             
-            open_positions = mt5.positions_get()
-            my_bot_positions = [p for p in open_positions if p.magic == MAGIC_NUMBER] if open_positions else []
+            try:
+                open_positions = mt5.positions_get()
+            except Exception as _position_error:
+                open_positions = None
+                _position_read_reason = f"positions_get failed ({type(_position_error).__name__})"
+            else:
+                _position_read_reason = "positions_get returned None"
+
+            if open_positions is None:
+                state.execution_uncertain = True
+                if not write_execution_latch(
+                    DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER,
+                    "RUNTIME_EXPOSURE", _position_read_reason
+                ):
+                    raise SystemExit("Hybrid runtime position exposure latch persistence failed")
+                logger.critical(f"[EXPOSURE HALT] {_position_read_reason}; skipping entry scan")
+                time.sleep(5)
+                continue
+
+            my_bot_positions = [
+                p for p in open_positions
+                if getattr(p, "magic", None) == MAGIC_NUMBER
+            ]
 
             # PENDING ORDERS COUNT AS COMMITTED RISK.
             #
@@ -12220,11 +12997,23 @@ def ai_trading_session():
             # cycle instead -- one missed scan costs nothing, one missed
             # pending order cost 22.50 on a 150.00 account.
             try:
-                _pending_orders = mt5.orders_get() or []
+                _pending_orders = mt5.orders_get()
             except Exception as _oe:
-                logger.warning(f"[EXPOSURE] cannot read pending orders ({_oe}) "
-                               f"-- skipping this scan rather than trading blind")
-                time.sleep(5); continue
+                _pending_orders = None
+                _pending_read_reason = f"orders_get failed ({type(_oe).__name__})"
+            else:
+                _pending_read_reason = "orders_get returned None"
+
+            if _pending_orders is None:
+                state.execution_uncertain = True
+                if not write_execution_latch(
+                    DATA_DIR, config.MT5_LOGIN, config.MT5_SERVER,
+                    "RUNTIME_PENDING_ORDERS", _pending_read_reason
+                ):
+                    raise SystemExit("Hybrid runtime pending-order latch persistence failed")
+                logger.critical(f"[EXPOSURE HALT] {_pending_read_reason}; skipping entry scan")
+                time.sleep(5)
+                continue
             my_bot_pending = [o for o in _pending_orders
                               if getattr(o, 'magic', None) == MAGIC_NUMBER]
             _committed_symbols = ({p.symbol for p in my_bot_positions}

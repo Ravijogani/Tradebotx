@@ -2,6 +2,7 @@ import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { createClient } from "npm:@supabase/supabase-js@2";
 
 import { corsHeaders } from "../_shared/cors.ts";
+import { assertStrategyAccess } from "../_shared/plan-access.ts";
 
 serve(async (req) => {
   if (req.method === 'OPTIONS') {
@@ -31,12 +32,17 @@ serve(async (req) => {
       throw new Error('Strategy ID is required');
     }
 
-    console.log(`Starting trading bot for user ${user.id}, strategy ${strategyId}`);
+    // Enforce plan, expiry, concurrent-bot allowance and engine mapping on
+    // the server before creating any "starting" state or performance records.
+    const strategyAccess = await assertStrategyAccess(supabaseClient, user.id, strategyId);
+    const strategyName = strategyAccess.strategyName;
+
+    console.log(`Starting trading bot for user ${user.id}, strategy ${strategyId}, plan ${strategyAccess.planType}`);
 
     // Verify user setup is approved
     const { data: setup, error: setupError } = await supabaseClient
       .from('user_setup')
-      .select('admin_approved, mt5_account, mt5_password, mt5_server, account_size, risk_per_trade, max_positions, telegram_chat_id')
+      .select('admin_approved, risk_per_trade, max_positions, telegram_chat_id')
       .eq('user_id', user.id)
       .single();
 
@@ -46,24 +52,22 @@ serve(async (req) => {
       throw new Error('Your account setup is not yet approved by admin');
     }
 
-    if (!setup.mt5_account || !setup.mt5_password || !setup.mt5_server) {
-      throw new Error('MT5 configuration is incomplete');
+    // Resolve the selected account from the encrypted account vault. The
+    // browser never supplies credentials; it only manages which account is
+    // primary. The worker revalidates this exact account ID before decrypting.
+    const { data: selectedAccount, error: accountError } = await supabaseClient
+      .from('user_mt5_accounts')
+      .select('id, mt5_account, mt5_server, broker_name, account_size, is_active, is_primary')
+      .eq('user_id', user.id)
+      .eq('is_active', true)
+      .eq('is_primary', true)
+      .maybeSingle();
+
+    if (accountError) throw accountError;
+    if (!selectedAccount) {
+      throw new Error('No active primary MT5 account found. Select an active primary account in Account Settings.');
     }
-
-    // Get strategy details
-    const { data: strategy, error: strategyError } = await supabaseClient
-      .from('strategies')
-      .select('name, is_active')
-      .eq('id', strategyId)
-      .single();
-
-    if (strategyError) throw strategyError;
-
-    if (!strategy.is_active) {
-      throw new Error('This strategy is currently inactive');
-    }
-
-    const strategyName = strategy.name;
+    const mt5AccountId = selectedAccount.id;
 
     // Check actual bot status from heartbeats (source of truth)
     const { data: heartbeat } = await supabaseClient
@@ -83,25 +87,23 @@ serve(async (req) => {
       throw new Error('This strategy is already running');
     }
 
-    // Create or update user_strategy record - set status to 'starting', NOT is_running=true
-    // Bot will confirm when it actually starts and gets a PID
-    const { data: userStrategy, error: userStrategyError } = await supabaseClient
-      .from('user_strategies')
-      .upsert({
-        user_id: user.id,
-        strategy_id: strategyId,
-        is_running: false, // Don't set to true until bot confirms it started
-        status: 'starting', // Indicates bot start command was sent
-        started_at: new Date().toISOString(),
-        stopped_at: null,
-        bot_pid: null, // Will be set by bot when it starts
-      }, {
-        onConflict: 'user_id,strategy_id'
-      })
-      .select()
-      .single();
-
-    if (userStrategyError) throw userStrategyError;
+    // Reserve the plan slot atomically in Postgres. The database reads the
+    // current plan and serializes all starts for this user, so two concurrent
+    // requests for different strategies cannot both consume the last slot.
+    const { data: userStrategy, error: reservationError } = await supabaseClient.rpc(
+      'reserve_strategy_slot',
+      {
+        p_strategy_id: strategyId,
+        p_mt5_account_id: mt5AccountId,
+      }
+    );
+    if (reservationError) {
+      console.error('Atomic strategy slot reservation failed:', reservationError);
+      throw new Error(reservationError.message || 'Could not reserve a strategy slot');
+    }
+    if (!userStrategy?.id || !userStrategy?.reservation_token) {
+      throw new Error('Strategy reservation did not return a valid one-time start token');
+    }
 
     console.log(`User strategy record created/updated: ${userStrategy.id}`);
 
@@ -123,14 +125,14 @@ serve(async (req) => {
     // On restart, preserve the original initial_balance for accurate P&L tracking
     if (!existingPerf) {
       // First time starting this strategy - create new performance record
-      console.log(`First time starting strategy - setting initial balance to ${setup.account_size}`);
+      console.log(`First time starting strategy - setting initial balance to ${selectedAccount.account_size}`);
       await serviceClient
         .from('strategy_performance')
         .insert({
           user_id: user.id,
           strategy_id: strategyId,
-          initial_balance: setup.account_size || 10000,
-          current_balance: setup.account_size || 10000,
+          initial_balance: selectedAccount.account_size || 10000,
+          current_balance: selectedAccount.account_size || 10000,
           total_trades: 0,
           winning_trades: 0,
           losing_trades: 0,
@@ -165,13 +167,21 @@ serve(async (req) => {
       body: {
         action: 'start',
         strategyId,
-        strategyName
+        strategyName,
+        mt5AccountId,
+        reservationToken: userStrategy.reservation_token
       }
     });
 
     if (triggerError) {
-      console.error('Failed to trigger bot:', triggerError);
-      
+      console.error('Bot trigger returned an error; preserving the start reservation for reconciliation:', triggerError);
+
+      // Do not blindly mark this start as stopped. The trigger may have
+      // consumed the one-time token and the worker may have received the
+      // command even if the response was lost. A consumed reservation blocks
+      // duplicate dispatch until a worker heartbeat or operator reconciliation
+      // changes the state. If validation failed before token consumption, the
+      // unconsumed reservation can be safely retried after its short timeout.
       // Try to get the actual error message from trigger-bot response
       let errorMessage = 'Failed to start bot on remote server';
       try {
@@ -190,8 +200,11 @@ serve(async (req) => {
     
     // Also check if trigger returned success: false
     if (triggerResult && triggerResult.success === false) {
-      console.error('Trigger bot returned failure:', triggerResult);
-      throw new Error(triggerResult.error || 'Bot manager rejected the start request');
+      console.error('Trigger bot returned an ambiguous failure after reservation:', triggerResult);
+      // Preserve the transitional state. The one-time token may already have
+      // been consumed and the worker may have received the command; only a
+      // heartbeat or explicit operator reconciliation can safely resolve it.
+      throw new Error(triggerResult.error || 'Bot start outcome is uncertain; wait for worker reconciliation before retrying.');
     }
 
     console.log(`Bot start command sent successfully:`, triggerResult);
@@ -208,7 +221,7 @@ serve(async (req) => {
             userId: user.id,
             type: 'strategy_status',
             title: 'Bot starting',
-            message: `Strategy: ${strategyName}\nAccount: ${setup.mt5_account}\nYou'll receive another notification when the bot is confirmed running.`,
+            message: `Strategy: ${strategyName}\nAccount: ${selectedAccount.mt5_account}\nYou'll receive another notification when the bot is confirmed running.`,
           }
         });
       } catch (telegramError) {

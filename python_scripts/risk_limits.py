@@ -64,6 +64,31 @@ PLATFORM_MAX_WEEKLY_LOSS_PERCENT: float = 10.0
 PLATFORM_MAX_DRAWDOWN_PERCENT: float = 10.0
 
 
+def validate_demo_account(account_info: Any) -> Tuple[bool, str]:
+    """
+    Hard demo-only account-mode gate for the forward-testing release.
+
+    MT5 account trade modes are DEMO=0, CONTEST=1, REAL=2. This build
+    intentionally has no environment-variable or caller override: real and
+    contest accounts are rejected until a separately reviewed release
+    explicitly changes the operating policy. Missing metadata fails closed.
+    """
+    if account_info is None:
+        return False, "MT5 account information is unavailable"
+    trade_mode = getattr(account_info, "trade_mode", None)
+    if trade_mode is None:
+        return False, "MT5 account trade mode is unavailable; demo status cannot be verified"
+    try:
+        mode = int(trade_mode)
+    except (TypeError, ValueError, OverflowError):
+        return False, "MT5 account trade mode is invalid; demo status cannot be verified"
+    if mode == 0:
+        return True, "verified MetaTrader 5 demo account"
+    labels = {1: "contest", 2: "real"}
+    label = labels.get(mode, f"unknown ({mode})")
+    return False, f"{label} account rejected: demo-only forward testing is enabled"
+
+
 class RiskVerdict(NamedTuple):
     breached: bool
     reason: str        # '' when not breached
@@ -284,39 +309,75 @@ def _weekly_baseline_path(data_dir: str) -> str:
     return os.path.join(data_dir, 'weekly_equity_baseline.json')
 
 
+class BaselineIntegrityError(RuntimeError):
+    """Raised when a persisted risk baseline cannot be trusted."""
+
+
 def load_or_init_weekly_baseline(data_dir: str, current_equity: float,
                                  week_key: Optional[str] = None) -> Tuple[float, str]:
     """
-    Restart-safe weekly-loss baseline, same contract as the daily one:
-    reuse the stored baseline while we're still in the same ISO week, and
-    only start a fresh one on a genuine new week. Without this a bot
-    restarted mid-week would re-baseline from whatever equity survived and
-    hand the account a fresh 10% to lose on top of what it already lost.
+    Restart-safe weekly-loss baseline.
 
-    Returns (baseline_equity, week_key).
+    A missing file is a legitimate first start. A present but unreadable,
+    malformed, non-finite or non-positive baseline is NOT a first start:
+    silently replacing it would reset the weekly loss allowance. In that case
+    callers must halt the engine and require operator review.
     """
     week_key = week_key or iso_week_key()
+    if not isinstance(current_equity, (int, float)) or not math.isfinite(current_equity) or current_equity <= 0:
+        raise BaselineIntegrityError("current equity is invalid; cannot establish weekly baseline")
+
+    path = _weekly_baseline_path(data_dir)
     try:
-        with open(_weekly_baseline_path(data_dir), 'r', encoding='utf-8') as f:
+        with open(path, 'r', encoding='utf-8') as f:
             saved = json.load(f)
-        if (saved.get('week') == week_key
-                and isinstance(saved.get('baseline'), (int, float))
-                and saved['baseline'] > 0):
-            return float(saved['baseline']), week_key
-    except (FileNotFoundError, json.JSONDecodeError, KeyError, TypeError, OSError):
-        pass
+    except FileNotFoundError:
+        if not persist_weekly_baseline(data_dir, week_key, float(current_equity)):
+            raise BaselineIntegrityError("weekly baseline file is missing and could not be persisted")
+        return float(current_equity), week_key
+    except (json.JSONDecodeError, UnicodeDecodeError, OSError) as exc:
+        raise BaselineIntegrityError(f"weekly baseline is unreadable or corrupt: {exc}") from exc
 
-    persist_weekly_baseline(data_dir, week_key, current_equity)
-    return current_equity, week_key
+    if not isinstance(saved, dict) or not isinstance(saved.get('week'), str):
+        raise BaselineIntegrityError("weekly baseline file has an invalid structure")
+
+    baseline = saved.get('baseline')
+    if (
+        isinstance(baseline, bool)
+        or not isinstance(baseline, (int, float))
+        or not math.isfinite(baseline)
+        or baseline <= 0
+    ):
+        raise BaselineIntegrityError("weekly baseline value is invalid; refusing to reset loss allowance")
+
+    if saved['week'] == week_key:
+        return float(baseline), week_key
+
+    # A structurally valid baseline from an earlier ISO week is a genuine
+    # rollover, so it is safe to establish the new week's starting equity.
+    if not persist_weekly_baseline(data_dir, week_key, float(current_equity)):
+        raise BaselineIntegrityError("new weekly baseline could not be persisted")
+    return float(current_equity), week_key
 
 
-def persist_weekly_baseline(data_dir: str, week_key: str, baseline: float) -> None:
+def persist_weekly_baseline(data_dir: str, week_key: str, baseline: float) -> bool:
+    """Atomically persist the weekly baseline; never leave a truncated JSON file."""
     try:
+        value = float(baseline)
+        if not math.isfinite(value) or value <= 0:
+            return False
         os.makedirs(data_dir, exist_ok=True)
-        with open(_weekly_baseline_path(data_dir), 'w', encoding='utf-8') as f:
-            json.dump({'week': week_key, 'baseline': baseline}, f)
-    except OSError as e:
-        print(f"[BASELINE] WARNING: could not persist weekly equity baseline: {e}")
+        path = _weekly_baseline_path(data_dir)
+        temp_path = path + '.tmp'
+        with open(temp_path, 'w', encoding='utf-8') as f:
+            json.dump({'week': week_key, 'baseline': value}, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temp_path, path)
+        return True
+    except (OSError, TypeError, ValueError) as e:
+        print(f"[BASELINE] ERROR: could not persist weekly equity baseline: {e}")
+        return False
 
 
 # =============================================================================
@@ -399,8 +460,14 @@ def net_currency_exposure(positions: Iterable[Dict[str, Any]]) -> Dict[str, floa
     """
     net: Dict[str, float] = {}
     for p in positions:
+        risk_value = p.get('risk', 1.0)
+        if risk_value is None:
+            risk_value = 1.0
+        risk_value = float(risk_value)
+        if not math.isfinite(risk_value) or risk_value < 0:
+            raise ValueError("currency exposure risk must be finite and non-negative")
         for cur, amt in position_exposure(
-            p.get('symbol', ''), p.get('direction', 'BUY'), float(p.get('risk', 1.0) or 1.0)
+            p.get('symbol', ''), p.get('direction', 'BUY'), risk_value
         ).items():
             net[cur] = net.get(cur, 0.0) + amt
     return net
@@ -434,3 +501,168 @@ def check_currency_exposure(symbol: str, direction: str,
             f"{symbol} {direction} is the same macro bet as positions already open"
         )
     return True, "currency exposure within limits"
+
+
+def check_account_exposure(
+    mt5_module: Any,
+    symbol: str,
+    direction: str,
+    incoming_risk_percent: float,
+    max_concurrent_trades: int,
+    max_total_risk_percent: float = PLATFORM_MAX_DAILY_LOSS_PERCENT,
+    account_equity: Optional[float] = None,
+) -> Tuple[bool, str]:
+    """Validate a proposed entry against the complete broker account book.
+
+    Existing position and pending-order risk is recalculated from each
+    broker-confirmed entry, stop, volume and contract calculation. Unknown
+    snapshots, missing stops, unknown order direction or unavailable contract
+    calculations fail closed. Pending orders count because they can activate
+    without another strategy decision.
+    """
+    try:
+        incoming = float(incoming_risk_percent)
+        total_cap = float(max_total_risk_percent)
+        max_count = int(max_concurrent_trades)
+        if (not math.isfinite(incoming) or incoming <= 0
+                or not math.isfinite(total_cap) or total_cap <= 0
+                or max_count <= 0 or not symbol or str(direction).upper() not in ("BUY", "SELL")):
+            return False, "invalid account exposure gate inputs"
+
+        positions = mt5_module.positions_get()
+        if positions is None:
+            return False, "account position snapshot unavailable"
+        orders = mt5_module.orders_get()
+        if orders is None:
+            return False, "account pending-order snapshot unavailable"
+        positions, orders = list(positions), list(orders)
+        committed_count = len(positions) + len(orders)
+        if committed_count >= max_count:
+            return False, (
+                f"account concurrent exposure limit reached "
+                f"({committed_count}/{max_count}, positions + pending orders)"
+            )
+
+        if account_equity is None:
+            account = mt5_module.account_info()
+            account_equity = getattr(account, "equity", 0.0) if account else 0.0
+        try:
+            equity = float(account_equity or 0.0)
+        except (TypeError, ValueError, OverflowError):
+            equity = 0.0
+        if not math.isfinite(equity) or equity <= 0:
+            return False, "valid account equity unavailable for exposure calculation"
+
+        buy_position = getattr(mt5_module, "POSITION_TYPE_BUY", None)
+        sell_position = getattr(mt5_module, "POSITION_TYPE_SELL", None)
+        buy_order_types = {
+            getattr(mt5_module, name) for name in (
+                "ORDER_TYPE_BUY_LIMIT", "ORDER_TYPE_BUY_STOP", "ORDER_TYPE_BUY_STOP_LIMIT",
+            ) if hasattr(mt5_module, name)
+        }
+        sell_order_types = {
+            getattr(mt5_module, name) for name in (
+                "ORDER_TYPE_SELL_LIMIT", "ORDER_TYPE_SELL_STOP", "ORDER_TYPE_SELL_STOP_LIMIT",
+            ) if hasattr(mt5_module, name)
+        }
+
+        currency_book = []
+        total_existing_risk = 0.0
+
+        def add_committed(symbol_value: Any, side: str, volume_value: Any,
+                          entry_value: Any, stop_value: Any) -> Optional[str]:
+            nonlocal total_existing_risk
+            instrument = str(symbol_value or "").strip()
+            try:
+                volume = float(volume_value)
+                entry = float(entry_value)
+                stop = float(stop_value)
+            except (TypeError, ValueError, OverflowError):
+                return "invalid broker exposure values"
+            if (not instrument or not all(math.isfinite(v) for v in (volume, entry, stop))
+                    or volume <= 0 or entry <= 0 or stop <= 0):
+                return f"{instrument or 'unknown symbol'} has missing/invalid volume, entry or stop"
+            if (side == "BUY" and stop >= entry) or (side == "SELL" and stop <= entry):
+                # A stop beyond entry may be a profitable stop, but we still
+                # need broker P/L to prove that. Do not guess from price alone.
+                pass
+            order_type = getattr(mt5_module, "ORDER_TYPE_BUY" if side == "BUY" else "ORDER_TYPE_SELL", None)
+            if order_type is None:
+                return "MT5 market-side constants unavailable"
+            try:
+                projected = mt5_module.order_calc_profit(order_type, instrument, volume, entry, stop)
+                if projected is None:
+                    return f"broker risk calculation unavailable for {instrument}"
+                projected = float(projected)
+            except Exception:
+                return f"broker risk calculation failed for {instrument}"
+            if not math.isfinite(projected):
+                return f"broker risk calculation invalid for {instrument}"
+            position_risk_amount = max(0.0, -projected)
+            total_existing_risk += position_risk_amount
+            # Currency concentration is weighted by broker-calculated stop
+            # risk as a percentage of equity, not by raw ticket count. A
+            # 0.01% micro-position must not count like a 1.5% risk position.
+            currency_book.append({
+                "symbol": instrument,
+                "direction": side,
+                "risk": position_risk_amount / equity * 100.0,
+            })
+            return None
+
+        for position in positions:
+            ptype = getattr(position, "type", None)
+            if ptype == buy_position:
+                side = "BUY"
+            elif ptype == sell_position:
+                side = "SELL"
+            else:
+                return False, "unknown account position direction"
+            problem = add_committed(
+                getattr(position, "symbol", None), side,
+                getattr(position, "volume", None),
+                getattr(position, "price_open", None),
+                getattr(position, "sl", None),
+            )
+            if problem:
+                return False, problem
+
+        for order in orders:
+            otype = getattr(order, "type", None)
+            if otype in buy_order_types:
+                side = "BUY"
+            elif otype in sell_order_types:
+                side = "SELL"
+            else:
+                return False, "unknown account pending-order direction"
+            volume = getattr(order, "volume_current", None)
+            if volume is None or float(volume or 0.0) <= 0:
+                volume = getattr(order, "volume_initial", None)
+            problem = add_committed(
+                getattr(order, "symbol", None), side, volume,
+                getattr(order, "price_open", None),
+                getattr(order, "sl", None),
+            )
+            if problem:
+                return False, problem
+
+        currency_ok, currency_reason = check_currency_exposure(
+            symbol, str(direction).upper(), currency_book, risk=incoming
+        )
+        if not currency_ok:
+            return False, currency_reason
+
+        existing_risk_percent = total_existing_risk / equity * 100.0
+        combined_risk_percent = existing_risk_percent + incoming
+        if (not math.isfinite(combined_risk_percent)
+                or combined_risk_percent > total_cap + 1e-9):
+            return False, (
+                f"account open-risk budget exceeded "
+                f"({combined_risk_percent:.2f}% > {total_cap:.2f}%)"
+            )
+        return True, (
+            f"account exposure verified: {committed_count} committed, "
+            f"{combined_risk_percent:.2f}% projected open risk"
+        )
+    except Exception as exc:
+        return False, f"account exposure verification failed: {type(exc).__name__}"

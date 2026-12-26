@@ -146,7 +146,12 @@ class BotRegistry:
                 self.key_str(key): {k: v for k, v in info.items() if k != 'process'}
                 for key, info in self._bots.items()
             }
-            self._state_path.write_text(json.dumps(serializable), encoding='utf-8')
+            # Never truncate the last known-good registry if the manager
+            # is interrupted during a write. Replace atomically so startup
+            # reconciliation sees either the old complete snapshot or the new one.
+            temp_path = self._state_path.with_name(self._state_path.name + ".tmp")
+            temp_path.write_text(json.dumps(serializable), encoding='utf-8')
+            os.replace(temp_path, self._state_path)
         except OSError as e:
             logger.warning(f"Could not persist bot registry state: {e}")
 
@@ -252,6 +257,33 @@ class _FailedAuthTracker:
 
 
 _auth_tracker = _FailedAuthTracker()
+
+
+_user_operation_locks_guard = threading.Lock()
+_user_operation_locks: dict[str, threading.RLock] = {}
+
+
+def serialize_user_bot_operation(function):
+    """Serialize start/stop control-plane operations for each user.
+
+    The registry's individual get/set calls are thread-safe, but a
+    check-process-spawn-set sequence must be atomic or simultaneous HTTP
+    requests can launch duplicate subprocesses for the same strategy. A
+    per-user lock also makes stop_all mutually exclusive with that user's
+    starts/stops without blocking unrelated users.
+    """
+    @wraps(function)
+    def wrapped(*args, **kwargs):
+        config = request.get_json(force=True, silent=True) or {}
+        user_id = config.get("user_id")
+        if not user_id:
+            return function(*args, **kwargs)
+        key = str(user_id)
+        with _user_operation_locks_guard:
+            lock = _user_operation_locks.setdefault(key, threading.RLock())
+        with lock:
+            return function(*args, **kwargs)
+    return wrapped
 
 
 def require_auth(get_secret):
@@ -430,6 +462,7 @@ def build_bot_blueprint(get_secret, bot_dir: Path, build_launch_args=None):
 
     @bp.route('/bot/start', methods=['POST'])
     @auth
+    @serialize_user_bot_operation
     def start_bot():
         try:
             config = request.get_json(force=True, silent=True) or {}
@@ -441,6 +474,9 @@ def build_bot_blueprint(get_secret, bot_dir: Path, build_launch_args=None):
                 return jsonify({'error': 'user_id required'}), 400
             if not strategy_id:
                 return jsonify({'error': 'strategy_id required'}), 400
+            mt5_account_id = config.get('mt5_account_id')
+            if not isinstance(mt5_account_id, str) or not mt5_account_id.strip():
+                return jsonify({'error': 'mt5_account_id required for account-bound bot start'}), 400
 
             logger.info(f"Bot start request: user={user_id} strategy={strategy_id} name={strategy_name!r}")
             logger.debug(f"Config (redacted): {json.dumps(redact_config(config))}")
@@ -500,6 +536,11 @@ def build_bot_blueprint(get_secret, bot_dir: Path, build_launch_args=None):
             # `ps`/Task Manager's "Command line" column or WMI, in addition to
             # whatever ends up in this process's own debug logs.
             child_env = dict(os.environ)
+            # Preserve the vault record identity independently of the MT5
+            # login/server tuple. A user's primary account may change while
+            # this process is running; the strategy row remains bound to the
+            # exact account selected at reservation time.
+            child_env['MT5_ACCOUNT_ID'] = str(config.get('mt5_account_id', ''))
             child_env['MT5_PASSWORD'] = str(config.get('mt5_password', ''))
             child_env['SUPABASE_SERVICE_KEY'] = str(config.get('supabase_service_key', ''))
             if config.get('gemini_api_key'):
@@ -533,6 +574,7 @@ def build_bot_blueprint(get_secret, bot_dir: Path, build_launch_args=None):
                 'started_at': datetime.now().isoformat(),
                 'user_id': user_id,
                 'strategy_id': strategy_id,
+                'mt5_account_id': config.get('mt5_account_id'),
                 'strategy_name': strategy_name,
             })
 
@@ -551,6 +593,7 @@ def build_bot_blueprint(get_secret, bot_dir: Path, build_launch_args=None):
 
     @bp.route('/bot/stop', methods=['POST'])
     @auth
+    @serialize_user_bot_operation
     def stop_bot():
         try:
             config = request.get_json(force=True, silent=True) or {}

@@ -42,40 +42,31 @@ serve(async (req) => {
 
     console.log(`Encrypting MT5 password for account ${accountData.mt5_account}`);
 
-    // If setting as primary, unset other primary accounts first
-    if (accountData.is_primary) {
-      await supabaseClient
-        .from('user_mt5_accounts')
-        .update({ is_primary: false })
-        .eq('user_id', user.id);
-    }
+    // Only this trusted Edge Function may call the account-creation RPC:
+    // browsers never receive the service-role key and cannot store plaintext
+    // passwords by calling the RPC directly.
+    const serviceClient = createClient(
+      Deno.env.get('SUPABASE_URL') ?? '',
+      Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? ''
+    );
 
-    // Check if this is the first account (auto-set as primary)
-    const { data: existingAccounts } = await supabaseClient
-      .from('user_mt5_accounts')
-      .select('id')
-      .eq('user_id', user.id);
-
-    const isFirstAccount = !existingAccounts || existingAccounts.length === 0;
-
-    // Save account with encrypted password
-    const { data, error } = await supabaseClient
-      .from('user_mt5_accounts')
-      .insert({
-        user_id: user.id,
-        account_name: accountData.account_name,
-        mt5_account: accountData.mt5_account,
-        mt5_password: encryptedPassword,
-        mt5_server: accountData.mt5_server,
-        broker_name: accountData.broker_name,
-        account_size: accountData.account_size,
-        is_primary: accountData.is_primary || isFirstAccount,
-        is_active: true
-      })
-      .select()
-      .single();
+    // Create the vault record and choose its primary status in one
+    // database transaction. The verified user ID is supplied by this
+    // authenticated Edge Function, and account mutations share the same lock
+    // as strategy starts.
+    const { data, error } = await serviceClient.rpc('create_mt5_account', {
+      p_user_id: user.id,
+      p_account_name: accountData.account_name,
+      p_mt5_account: accountData.mt5_account,
+      p_mt5_password: encryptedPassword,
+      p_mt5_server: accountData.mt5_server,
+      p_broker_name: accountData.broker_name ?? null,
+      p_account_size: Number(accountData.account_size ?? 0),
+      p_is_primary: accountData.is_primary === true,
+    });
 
     if (error) throw error;
+    if (!data?.id) throw new Error('MT5 account creation did not return an account ID');
 
     console.log(`MT5 account encrypted and saved for user ${user.id}`);
 

@@ -111,11 +111,12 @@ check("a trade that cannot be sized is refused, not guessed", t4)
 def t5():
     # THE ONE THAT MATTERS: the check must not be computed from the thing it
     # is checking.
-    i = SRC.find('actual_risk_dollars')
-    body = SRC[max(0, i - 1500):i + 900]
+    execution_start = SRC.index('def place_ai_trade(')
+    i = SRC.find('actual_risk_dollars', execution_start)
+    body = SRC[max(execution_start, i - 1500):i + 900]
     assert '_risk_per_lot' in body, \
         "actual risk is still derived from the intended risk rather than measured"
-    j = SRC.find('actual_risk_dollars = lot_size * _risk_per_lot')
+    j = SRC.find('actual_risk_dollars = lot_size * _risk_per_lot', execution_start)
     assert j > 0, "actual risk is not computed from the broker's per-lot figure"
 check("the risk check is measured independently of the lot calculation", t5)
 

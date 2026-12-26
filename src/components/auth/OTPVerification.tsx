@@ -46,17 +46,19 @@ export const OTPVerification = ({ open = true, onOpenChange, email, otpType, onV
         throw new Error('Please enter a 6-digit OTP');
       }
 
-      // Verify OTP
-      const { data, error } = await supabase.rpc('verify_otp', {
-        p_email: email,
-        p_otp_code: otp,
-        p_otp_type: otpType
+      // Verify OTP through the server-side Edge Function. The browser
+      // never receives permission to read OTP rows or execute verification SQL.
+      const { data, error } = await supabase.functions.invoke('verify-otp', {
+        body: {
+          email,
+          otpCode: otp,
+          otpType,
+        },
       });
 
       if (error) throw error;
-
-      if (!data) {
-        throw new Error('Invalid or expired OTP');
+      if (data?.success !== true) {
+        throw new Error('Invalid, expired or locked verification code');
       }
 
       toast({

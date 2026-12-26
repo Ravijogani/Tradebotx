@@ -69,6 +69,32 @@ _settings_cache_at: float = 0.0
 # grace whatsoever -- an emergency stop on a live position must never wait.
 _confirmed_running: set = set()
 _first_check_at: Dict[tuple, float] = {}
+_account_status_cache: Dict[tuple, tuple] = {}
+ACCOUNT_STATUS_TTL_SECONDS = 15.0
+
+
+def _account_is_active(supabase, user_id: str, account_id: str,
+                       ttl_seconds: float = ACCOUNT_STATUS_TTL_SECONDS) -> Optional[bool]:
+    """Return the vault account's active state; None means transport unknown."""
+    key = (str(user_id), str(account_id))
+    now = time.time()
+    cached = _account_status_cache.get(key)
+    if cached and now - cached[1] <= ttl_seconds:
+        return cached[0]
+    try:
+        res = (supabase.table('user_mt5_accounts')
+               .select('is_active')
+               .eq('id', account_id)
+               .eq('user_id', user_id)
+               .limit(1)
+               .execute())
+        rows = res.data or []
+        active = bool(rows and rows[0].get('is_active') is True)
+        _account_status_cache[key] = (active, now)
+        return active
+    except Exception:
+        return None
+
 
 # How long after this process's FIRST check a not-yet-confirmed launch may sit
 # at is_running=false before we conclude the start genuinely failed. Generous
@@ -84,6 +110,7 @@ def reset_state() -> None:
     _settings_cache_at = 0.0
     _confirmed_running.clear()
     _first_check_at.clear()
+    _account_status_cache.clear()
 
 
 def explicit_stop_exists(supabase, user_id: str, strategy_id: str,
@@ -173,15 +200,17 @@ def confirm_bot_started(supabase, user_id: str, strategy_id: str,
     # checked by the caller before we get here.
     claimable = ('starting', 'stopped')
     try:
-        res = (supabase.table('user_strategies')
-               .update({'is_running': True,
-                        'status': 'running',
-                        'bot_pid': pid,
-                        'stopped_at': None})
-               .eq('user_id', user_id)
-               .eq('strategy_id', strategy_id)
-               .in_('status', list(claimable))
-               .execute())
+        query = (supabase.table('user_strategies')
+                 .update({'is_running': True,
+                          'status': 'running',
+                          'bot_pid': pid,
+                          'stopped_at': None})
+                 .eq('user_id', user_id)
+                 .eq('strategy_id', strategy_id))
+        expected_account_id = os.getenv('MT5_ACCOUNT_ID')
+        if expected_account_id:
+            query = query.eq('mt5_account_id', expected_account_id)
+        res = query.in_('status', list(claimable)).execute()
     except Exception:
         # Fail OPEN, consistent with the rest of this module: if we cannot
         # write the confirmation we must NOT refuse to trade. The startup
@@ -301,7 +330,7 @@ def check_remote_stop(supabase, user_id: str, strategy_id: str,
 
     try:
         res = (supabase.table('user_strategies')
-               .select('is_running,status')
+               .select('is_running,status,mt5_account_id')
                .eq('user_id', user_id)
                .eq('strategy_id', strategy_id)
                .limit(1)
@@ -312,6 +341,23 @@ def check_remote_stop(supabase, user_id: str, strategy_id: str,
     rows = res.data or []
     if not rows:
         return None  # no row yet: see docstring, don't infer a stop
+
+    expected_account_id = os.getenv('MT5_ACCOUNT_ID')
+    if expected_account_id and str(rows[0].get('mt5_account_id') or '') != expected_account_id:
+        return StopSignal(
+            reason='account_binding_mismatch',
+            detail=('This worker is bound to a different MT5 vault account than the '
+                    'user_strategies record. Trading is stopped to prevent account drift.'),
+        )
+    if expected_account_id:
+        account_active = _account_is_active(supabase, user_id, expected_account_id)
+        if account_active is False:
+            return StopSignal(
+                reason='account_inactive',
+                detail=('The MT5 vault account bound to this strategy is inactive or no '
+                        'longer available. Trading is stopped; select an active account '
+                        'before starting again.'),
+            )
 
     if rows[0].get('is_running') is True:
         _confirmed_running.add(key)   # latch: later falses are authoritative

@@ -33,58 +33,43 @@ const Landing = () => {
   const structuredData = {
     "@context": "https://schema.org",
     "@type": "SoftwareApplication",
-    "name": "TradeBotX - Best AI Algorithmic Trading Bot",
+    "name": "TradeBotX MT5 Trading Automation",
     "applicationCategory": "FinanceApplication",
-    "operatingSystem": "Web, Windows, Mac, Linux",
-    "description": "TradeBotX is the #1 AI-powered algorithmic trading platform for Forex and Crypto. Trusted by 10,000+ traders with 98.7% uptime, proven strategies, 24/7 automated execution, and advanced risk management.",
-    "url": "https://tradebotx.com",
-    "screenshot": "https://tradebotx.com/dashboard-preview.jpg",
-    "keywords": "best algorithmic trading bot, automated forex trading, crypto trading bot, AI trading platform, MetaTrader 5 bot, best trading bot, algo trading software",
+    "operatingSystem": "Web",
+    "description": "MT5-connected trading automation for Gold, Forex and broker-supported crypto instruments, with strategy access controls and demo-first forward testing.",
+    "url": "https://tradebotx.pro/",
     "offers": [
       {
         "@type": "Offer",
-        "name": "Free Trial Plan",
-        "description": "Get started with basic algorithmic trading features",
+        "name": "Free Plan",
+        "description": "Free access with the strategy allowance and features shown on the pricing page.",
         "price": "0",
-        "priceCurrency": "INR",
-        "availability": "https://schema.org/InStock"
+        "priceCurrency": "INR"
       },
       {
         "@type": "Offer",
         "name": "Pro Plan",
-        "description": "Professional trading with unlimited strategies and advanced AI",
-        "price": "9999",
-        "priceCurrency": "INR",
-        "availability": "https://schema.org/InStock"
+        "description": "Up to five concurrent strategies, subject to strategy eligibility.",
+        "price": "99",
+        "priceCurrency": "INR"
       },
       {
         "@type": "Offer",
         "name": "Enterprise Plan",
-        "description": "Premium features with dedicated support and custom strategies",
-        "price": "49999",
-        "priceCurrency": "INR",
-        "availability": "https://schema.org/InStock"
+        "description": "Higher strategy allowance and enterprise features.",
+        "price": "299",
+        "priceCurrency": "INR"
       }
     ],
-    "aggregateRating": {
-      "@type": "AggregateRating",
-      "ratingValue": "4.8",
-      "reviewCount": "127",
-      "ratingCount": "127",
-      "bestRating": "5",
-      "worstRating": "1"
-    },
     "featureList": [
-      "AI-Powered Trading Algorithms",
-      "24/7 Automated Execution",
-      "Real-Time Market Analysis",
-      "Advanced Risk Management",
-      "Multi-Strategy Support",
-      "MetaTrader 5 Integration",
-      "Forex & Crypto Trading",
-      "Professional Analytics Dashboard",
-      "Telegram Notifications",
-      "Bank-Grade Security"
+      "MetaTrader 5 integration",
+      "Gold and Forex strategy automation",
+      "Broker-supported crypto instruments",
+      "Server-side strategy and plan entitlements",
+      "Account risk guardrails",
+      "Trade monitoring and reporting",
+      "Telegram notifications",
+      "Demo-account forward testing"
     ]
   };
 
@@ -92,9 +77,9 @@ const Landing = () => {
     <div className="min-h-screen">
       <ScrollProgress />
       <SEOHead
-        title="TradeBotX - Best AI Algorithmic Trading Bot for Forex & Crypto | #1 Automated Trading Platform"
-        description="TradeBotX is the #1 AI-powered algorithmic trading bot with 98.7% uptime. Automate Forex & Crypto trading with proven strategies, 24/7 execution, real-time analytics, and MetaTrader 5 integration. Trusted by 10,000+ traders worldwide. Start free trial today!"
-        keywords="best trading bot, algorithmic trading bot, automated forex trading, crypto trading bot, AI trading platform, MetaTrader 5 bot, forex robot, crypto automation, trading algorithm, algo trading software, best algo trading platform, automated trading system, forex EA, expert advisor, trading bot software, best forex bot, best crypto bot, cryptocurrency trading bot, automated crypto trading, trading automation platform"
+        title="TradeBotX | MT5 Trading Automation for Gold, Forex & Supported Crypto"
+        description="Explore MT5-connected trading automation for Gold, Forex and broker-supported crypto, with strategy access controls, risk guardrails and demo-first forward testing. Trading involves risk."
+        keywords="TradeBotX, MetaTrader 5 automation, Gold trading strategies, Forex trading automation, MT5 crypto instruments, demo forward testing, algorithmic trading risk controls"
         structuredData={structuredData}
       />
       <Navbar />

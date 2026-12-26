@@ -11,12 +11,12 @@ const plans = [
     period: "forever",
     description: "Perfect for beginners to explore algo trading",
     features: [
-      "1 Trading Strategy",
+      "1 Concurrent Trading Strategy",
       "Partner Brokers Only (XM, Vantage, PepperStone)",
-      "MT5 Integration with Encrypted Credentials",
+      "Single MT5 Account Connection with Encrypted Credentials",
       "Email & Telegram Notifications",
       "AI-Powered Onboarding Assistant",
-      "Basic Performance Analytics",
+      "Basic Performance Dashboard & Trade Tracking",
       "Trade Journal & P&L Reports",
       "Real-time Trade Tracking",
       "Community Support",
@@ -30,11 +30,11 @@ const plans = [
     period: "month",
     description: "For serious traders scaling their portfolio",
     features: [
-      "5 Trading Strategies (Multiple Concurrent Bots)",
-      "Any MT5 Broker Supported",
-      "Advanced Risk Management Tools",
-      "AI-Generated Trading Insights",
-      "Priority Email & Telegram Alerts",
+      "Up to 5 Concurrent Strategies",
+      "Other Compatible MT5 Brokers",
+      "Platform Risk Guardrails & Trade Monitoring",
+      "AI-Assisted Trading Insights",
+      "Email & Telegram Alerts",
       "Advanced Analytics Dashboard",
       "Detailed Trade History & Reports",
       "Export Data (CSV/PDF)",
@@ -49,21 +49,12 @@ const plans = [
     name: "Enterprise",
     price: 299,
     period: "month",
-    description: "Maximum power for professional traders",
+    description: "For traders needing the highest strategy concurrency and catalogue access",
     features: [
-      "Unlimited Trading Strategies",
-      "Multi-Account Management",
-      "Custom Strategy Development",
-      "Dedicated Admin Dashboard Access",
-      "Advanced Bot Monitoring & Control",
-      "Custom Email Templates",
-      "Invoice Generation & Payment Tracking",
-      "User Role Management",
-      "Platform Settings Control",
-      "24/7 Dedicated Support",
-      "Dedicated Account Manager",
-      "Advanced Audit Logging",
-      "System Health Monitoring",
+      "Up to 999 Concurrent Strategies",
+      "Free, Pro & Enterprise Strategy Catalogue",
+      "Extended Bot Monitoring & Audit Logs",
+      "Advanced Analytics & Reporting",
     ],
     cta: "Start 7-Day Free Trial",
     popular: false,
@@ -79,7 +70,7 @@ export const PricingSection = () => {
             Choose Your Trading Plan
           </h2>
           <p className="text-base sm:text-lg md:text-xl text-muted-foreground px-4">
-            Start free forever or try premium features with our risk-free trials. No credit card required.
+            Start on Free or try Pro and Enterprise for 7 days. No card is required at signup. Trading involves risk.
           </p>
         </div>
 
@@ -109,7 +100,7 @@ export const PricingSection = () => {
                 </div>
 
                 <div className="flex items-baseline gap-1">
-                  <span className="text-5xl font-bold">${plan.price}</span>
+                  <span className="text-5xl font-bold">₹{plan.price}</span>
                   <span className="text-muted-foreground">/{plan.period}</span>
                 </div>
 
@@ -167,7 +158,7 @@ export const PricingSection = () => {
                   </div>
 
                   <div className="flex items-baseline gap-1">
-                    <span className="text-4xl font-bold">${plan.price}</span>
+                    <span className="text-4xl font-bold">₹{plan.price}</span>
                     <span className="text-muted-foreground text-sm">/{plan.period}</span>
                   </div>
 
