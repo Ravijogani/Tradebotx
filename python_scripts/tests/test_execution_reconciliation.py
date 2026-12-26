@@ -733,6 +733,37 @@ def test_close_reconciliation_explicit_reject_is_not_retried_as_fill():
     assert outcome.status == ExecutionStatus.REJECTED
 
 
+def test_recovery_comparison_accepts_supabase_dictionary_rows():
+    from execution_reconciliation import (
+        read_strategy_exposure_snapshot, compare_strategy_exposure,
+    )
+    broker = SimpleNamespace(ticket=301, symbol="XAUUSD", magic=1234, volume=0.02)
+    pending = SimpleNamespace(ticket=401, symbol="EURUSD", magic=1234, volume=0.10)
+    snapshot = read_strategy_exposure_snapshot(
+        FakeExposureMT5(positions=[broker], orders=[pending]), 1234
+    )
+    # Supabase .execute().data rows are dictionaries, not MT5-style objects.
+    saved_position = {"ticket": 301, "symbol": "XAUUSD", "volume": 0.02}
+    saved_order = {"ticket": 401, "symbol": "EURUSD", "volume": 0.10}
+    result = compare_strategy_exposure(snapshot, [saved_position], [saved_order])
+    assert result.ok is True
+    assert result.reason == "broker and persisted exposure match by exact ticket"
+
+
+def test_recovery_comparison_rejects_malformed_supabase_dictionary_rows():
+    from execution_reconciliation import (
+        read_strategy_exposure_snapshot, compare_strategy_exposure,
+    )
+    snapshot = read_strategy_exposure_snapshot(
+        FakeExposureMT5(positions=[], orders=[]), 1234
+    )
+    result = compare_strategy_exposure(
+        snapshot, [{"ticket": 501, "symbol": "EURUSD", "volume": "invalid"}], []
+    )
+    assert result.ok is False
+    assert "invalid volume" in result.reason
+
+
 if __name__ == "__main__":
     tests = [value for name, value in globals().copy().items()
              if name.startswith("test_") and callable(value)]
